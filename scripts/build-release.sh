@@ -29,7 +29,8 @@ find_latest_zig() {
     local candidates=()
     local path
     if [[ -n "${ZIG:-}" ]]; then
-        candidates+=("$ZIG")
+        printf '%s\n' "$ZIG"
+        return 0
     fi
     if command -v zig >/dev/null 2>&1; then
         candidates+=("$(command -v zig)")
@@ -163,6 +164,9 @@ build_target() {
         -Doptimize=ReleaseSmall
 
     cp -f "$ROOT_DIR/zig-out/bin/anytls-zig" "$output"
+    if [[ "$name" == x86_64 && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+        [[ "$("$output" --version)" == "$VERSION" ]] || { echo "error: embedded version differs from VERSION" >&2; exit 1; }
+    fi
 
     if [[ "$WITH_UPX" == "1" ]]; then
         case "$name" in

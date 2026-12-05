@@ -3,7 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const version_text = std.mem.trim(u8, @embedFile("VERSION"), " \r\n");
+    const version_file = b.build_root.handle.readFileAlloc(b.allocator, "VERSION", 128) catch @panic("cannot read VERSION");
+    const version_text = std.mem.trim(u8, version_file, " \r\n");
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version_text);
