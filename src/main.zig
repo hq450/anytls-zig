@@ -38,9 +38,7 @@ const DEFAULT_PADDING_SCHEME =
     "6=500-1000\n" ++
     "7=500-1000";
 const CONNECTION_WORKER_COUNT = 32;
-const RELAY_WORKER_COUNT = 32;
-const CONNECTION_THREAD_STACK_SIZE = 256 * 1024;
-const RELAY_THREAD_STACK_SIZE = 128 * 1024;
+const CONNECTION_THREAD_STACK_SIZE = 384 * 1024;
 
 var insecure_sni_disabled = std.atomic.Value(bool).init(false);
 
@@ -51,7 +49,9 @@ const Config = struct {
     server_port: u16 = 443,
     sni: []const u8 = "",
     password: []const u8 = "",
+    trust: std.crypto.Certificate.Bundle = .{},
     insecure: bool = true,
+    reuse: bool = true,
 };
 
 const SocksTarget = struct {
@@ -60,47 +60,38 @@ const SocksTarget = struct {
     port: u16,
 };
 
-const Frame = struct {
-    cmd: u8,
-    sid: u32,
-    data: []u8,
-};
-
 const TlsConn = struct {
     stream: std.net.Stream,
     stream_reader: std.net.Stream.Reader,
     stream_writer: std.net.Stream.Writer,
     tls: TlsClient,
-    ca_bundle: ?std.crypto.Certificate.Bundle = null,
-    write_mutex: std.Thread.Mutex = .{},
 
-    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool) !*TlsConn {
-        const tls_host = tlsHost(server_host, sni);
+    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle) !*TlsConn {
+        const tls_host = if (insecure) tlsHost(server_host, sni) else if (sni.len != 0) sni else server_host;
         if (insecure and insecure_sni_disabled.load(.acquire)) {
-            return try connectWithTlsHost(allocator, server_host, server_port, "", insecure);
+            return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust);
         }
         if (insecure and tls_host.len > 0) {
-            return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure) catch |err| switch (err) {
+            return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust) catch |err| switch (err) {
                 error.CertificateHostMismatch => {
                     std.log.warn("TLS certificate host mismatch for SNI {s}, retrying without SNI in insecure mode", .{tls_host});
                     insecure_sni_disabled.store(true, .release);
-                    return try connectWithTlsHost(allocator, server_host, server_port, "", insecure);
+                    return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust);
                 },
                 else => return err,
             };
         }
-        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure);
+        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust);
     }
 
-    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool) !*TlsConn {
+    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle) !*TlsConn {
         const self = try allocator.create(TlsConn);
         errdefer allocator.destroy(self);
 
         self.* = undefined;
-        self.write_mutex = .{};
-        self.ca_bundle = null;
         self.stream = try std.net.tcpConnectToHost(allocator, server_host, server_port);
         errdefer self.stream.close();
+        try socketTimeouts(self.stream.handle);
 
         const tls_read_buffer = try allocator.alloc(u8, TlsClient.min_buffer_len * 2);
         errdefer allocator.free(tls_read_buffer);
@@ -114,18 +105,12 @@ const TlsConn = struct {
         self.stream_reader = self.stream.reader(socket_read_buffer);
         self.stream_writer = self.stream.writer(tls_write_buffer);
 
-        if (!insecure) {
-            self.ca_bundle = .{};
-            try self.ca_bundle.?.rescan(allocator);
-        }
-        errdefer if (self.ca_bundle) |*bundle| bundle.deinit(allocator);
-
         self.tls = try TlsClient.init(
             self.stream_reader.interface(),
             &self.stream_writer.interface,
             .{
                 .host = if (tls_host.len > 0) .{ .explicit = tls_host } else .no_verification,
-                .ca = if (insecure) .no_verification else .{ .bundle = self.ca_bundle.? },
+                .ca = if (insecure) .no_verification else .{ .bundle = trust },
                 .read_buffer = tls_read_buffer,
                 .write_buffer = socket_write_buffer,
                 .allow_truncation_attacks = true,
@@ -135,15 +120,9 @@ const TlsConn = struct {
     }
 
     fn writeAll(self: *TlsConn, data: []const u8) !void {
-        self.write_mutex.lock();
-        defer self.write_mutex.unlock();
         try self.tls.writer.writeAll(data);
         try self.tls.writer.flush();
         try self.stream_writer.interface.flush();
-    }
-
-    fn readExact(self: *TlsConn, out: []u8) !void {
-        try self.tls.reader.readSliceAll(out);
     }
 
     fn close(self: *TlsConn, allocator: Allocator) void {
@@ -151,13 +130,8 @@ const TlsConn = struct {
         allocator.free(self.tls.writer.buffer);
         allocator.free(self.stream_reader.file_reader.interface.buffer);
         allocator.free(self.stream_writer.interface.buffer);
-        if (self.ca_bundle) |*bundle| bundle.deinit(allocator);
         self.stream.close();
         allocator.destroy(self);
-    }
-
-    fn shutdown(self: *TlsConn) void {
-        posix.shutdown(self.stream.handle, .both) catch {};
     }
 };
 
@@ -179,6 +153,7 @@ fn printUsage() void {
         \\  -sni VALUE              TLS SNI
         \\  --insecure              Disable CA verification, default
         \\  --verify                Enable system CA and host verification
+        \\  -dr, --no-reuse         Close the transport after each SOCKS stream
         \\  --version, version      Show version
         \\  -h, --help              Show help
         \\
@@ -307,9 +282,11 @@ fn parseArgs(allocator: Allocator) !Config {
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--password")) {
             cfg.password = try allocator.dupe(u8, args.next() orelse dieUsage());
         } else if (std.mem.eql(u8, arg, "--password-file")) {
-            cfg.password = try allocator.dupe(u8, try readTextFileTrimmed(allocator, args.next() orelse dieUsage()));
+            cfg.password = try readTextFileTrimmed(allocator, args.next() orelse dieUsage());
         } else if (std.mem.eql(u8, arg, "-sni") or std.mem.eql(u8, arg, "--sni")) {
             cfg.sni = try allocator.dupe(u8, args.next() orelse dieUsage());
+        } else if (std.mem.eql(u8, arg, "-dr") or std.mem.eql(u8, arg, "--no-reuse")) {
+            cfg.reuse = false;
         } else if (std.mem.eql(u8, arg, "--insecure")) {
             cfg.insecure = true;
         } else if (std.mem.eql(u8, arg, "--verify")) {
@@ -366,13 +343,13 @@ fn appendWasteFrame(allocator: Allocator, out: *std.ArrayList(u8), data_len: usi
     @memset(frame[HEADER_LEN..], 0);
 }
 
-fn writeFirstPacket(allocator: Allocator, conn: *TlsConn, settings: []const u8, socks_addr: []const u8) !void {
+fn writeOpenPacket(allocator: Allocator, conn: *TlsConn, sid: u32, settings: []const u8, socks_addr: []const u8) !void {
     var packet = std.ArrayList(u8).empty;
     defer packet.deinit(allocator);
-    try appendFrame(allocator, &packet, CMD_SETTINGS, 0, settings);
-    try appendFrame(allocator, &packet, CMD_SYN, 1, "");
-    try appendFrame(allocator, &packet, CMD_PSH, 1, socks_addr);
-    if (packet.items.len < PADDING1_SIZE and PADDING1_SIZE - packet.items.len > HEADER_LEN) {
+    if (sid == 1) try appendFrame(allocator, &packet, CMD_SETTINGS, 0, settings);
+    try appendFrame(allocator, &packet, CMD_SYN, sid, "");
+    try appendFrame(allocator, &packet, CMD_PSH, sid, socks_addr);
+    if (sid == 1 and packet.items.len < PADDING1_SIZE and PADDING1_SIZE - packet.items.len > HEADER_LEN) {
         try appendWasteFrame(allocator, &packet, PADDING1_SIZE - packet.items.len - HEADER_LEN);
     }
     try conn.writeAll(packet.items);
@@ -384,32 +361,23 @@ fn writeFrame(conn: *TlsConn, cmd: u8, sid: u32, data: []const u8) !void {
     header[0] = cmd;
     std.mem.writeInt(u32, header[1..5], sid, .big);
     std.mem.writeInt(u16, header[5..7], @intCast(data.len), .big);
-    conn.write_mutex.lock();
-    defer conn.write_mutex.unlock();
     try conn.tls.writer.writeAll(&header);
     if (data.len > 0) try conn.tls.writer.writeAll(data);
     try conn.tls.writer.flush();
     try conn.stream_writer.interface.flush();
 }
 
-fn writeDataFramePadded(allocator: Allocator, conn: *TlsConn, sid: u32, data: []const u8) !void {
-    var packet = std.ArrayList(u8).empty;
-    defer packet.deinit(allocator);
-    try appendFrame(allocator, &packet, CMD_PSH, sid, data);
-    if (packet.items.len < PADDING2_SIZE and PADDING2_SIZE - packet.items.len > HEADER_LEN) {
-        try appendWasteFrame(allocator, &packet, PADDING2_SIZE - packet.items.len - HEADER_LEN);
-    }
-    try conn.writeAll(packet.items);
-}
-
-fn readFrame(allocator: Allocator, conn: *TlsConn) !Frame {
-    var header: [HEADER_LEN]u8 = undefined;
-    try conn.readExact(&header);
-    const data_len = std.mem.readInt(u16, header[5..7], .big);
-    const data = try allocator.alloc(u8, data_len);
-    errdefer allocator.free(data);
-    if (data_len > 0) try conn.readExact(data);
-    return .{ .cmd = header[0], .sid = std.mem.readInt(u32, header[1..5], .big), .data = data };
+fn writeDataFrame(conn: *TlsConn, sid: u32, data: []const u8) !void {
+    if (sid != 1 or data.len + 2 * HEADER_LEN >= PADDING2_SIZE)
+        return writeFrame(conn, CMD_PSH, sid, data);
+    var packet: [PADDING2_SIZE]u8 = @splat(0);
+    packet[0] = CMD_PSH;
+    std.mem.writeInt(u32, packet[1..5], sid, .big);
+    std.mem.writeInt(u16, packet[5..7], @intCast(data.len), .big);
+    @memcpy(packet[HEADER_LEN..][0..data.len], data);
+    const offset = HEADER_LEN + data.len;
+    std.mem.writeInt(u16, packet[offset + 5 ..][0..2], @intCast(packet.len - offset - HEADER_LEN), .big);
+    try conn.writeAll(&packet);
 }
 
 fn writeAuth(conn: *TlsConn, password: []const u8) !void {
@@ -466,7 +434,7 @@ fn recvAllFd(fd: posix.fd_t, buf: []u8) !void {
 fn sendAllFd(fd: posix.fd_t, data: []const u8) !void {
     var offset: usize = 0;
     while (offset < data.len) {
-        const n = try posix.send(fd, data[offset..], 0);
+        const n = try posix.send(fd, data[offset..], if (@hasDecl(posix.MSG, "NOSIGNAL")) posix.MSG.NOSIGNAL else 0);
         if (n == 0) return error.EndOfStream;
         offset += n;
     }
@@ -495,100 +463,283 @@ fn readSocksTarget(allocator: Allocator, stream: std.net.Stream) !SocksTarget {
     return .{ .atyp = atyp, .addr = addr, .port = std.mem.readInt(u16, &port_buf, .big) };
 }
 
-fn handleSocks(allocator: Allocator, client: std.net.Stream, cfg: Config, relay_pool: *std.Thread.Pool) !void {
+// Only an active SOCKS handler or the idle sweeper owns a session at a time.
+// TLS control records may update both cipher directions, so all TLS I/O stays
+// on that single owner, including when local and remote data are both ready.
+const Session = struct {
+    tls: *TlsConn,
+    serial: u64,
+    sid: u32 = 0,
+    idle_since: i64 = 0,
+    peer_v2: bool = false,
+    ack_deadline: ?i64 = null,
+    header: [HEADER_LEN]u8 = undefined,
+    header_used: usize = 0,
+    remaining: usize = 0,
+    settings: [128]u8 = undefined,
+
+    fn destroy(self: *Session, a: Allocator) void {
+        self.tls.close(a);
+        a.destroy(self);
+    }
+
+    fn open(self: *Session, a: Allocator, addr: []const u8) !void {
+        self.sid = std.math.add(u32, self.sid, 1) catch return error.StreamIdExhausted;
+        const settings = if (self.sid == 1) try makeSettings(a) else "";
+        defer if (self.sid == 1) a.free(settings);
+        try writeOpenPacket(a, self.tls, self.sid, settings, addr);
+        self.ack_deadline = if (self.sid > 1 and self.peer_v2) nowMs() + 3000 else null;
+    }
+
+    fn buffered(self: *Session) bool {
+        return self.tls.tls.reader.bufferedLen() != 0 or self.tls.tls.input.bufferedLen() != 0 or self.tls.tls.eof();
+    }
+
+    // Consume one TLS buffer, carrying a partial header/payload into the next
+    // poll. Late data and FIN from a previous stream never reach its successor.
+    fn readStep(self: *Session, local: ?posix.fd_t) !bool {
+        const reader = &self.tls.tls.reader;
+        if (reader.bufferedLen() == 0) try reader.fillMore();
+        while (reader.bufferedLen() != 0) {
+            if (self.header_used < HEADER_LEN) {
+                const n = @min(HEADER_LEN - self.header_used, reader.bufferedLen());
+                @memcpy(self.header[self.header_used..][0..n], reader.buffered()[0..n]);
+                self.header_used += n;
+                reader.toss(n);
+                if (self.header_used < HEADER_LEN) break;
+                self.remaining = std.mem.readInt(u16, self.header[5..7], .big);
+            }
+            const cmd = self.header[0];
+            const sid = std.mem.readInt(u32, self.header[1..5], .big);
+            const len = std.mem.readInt(u16, self.header[5..7], .big);
+            const n = @min(self.remaining, reader.bufferedLen());
+            const data = reader.buffered()[0..n];
+            if (cmd == CMD_PSH and sid == self.sid and n != 0) {
+                if (local) |fd| try sendAllFd(fd, data);
+            } else if (cmd == CMD_SERVER_SETTINGS and len <= self.settings.len) {
+                @memcpy(self.settings[len - self.remaining ..][0..n], data);
+            }
+            reader.toss(n);
+            self.remaining -= n;
+            if (self.remaining != 0) break;
+            self.header_used = 0;
+            switch (cmd) {
+                CMD_ALERT => return error.SessionAlert,
+                CMD_HEART_REQUEST => try writeFrame(self.tls, CMD_HEART_RESPONSE, sid, ""),
+                CMD_SERVER_SETTINGS => if (len <= self.settings.len) {
+                    var lines = std.mem.tokenizeAny(u8, self.settings[0..len], "\r\n");
+                    while (lines.next()) |line| {
+                        if (std.mem.startsWith(u8, line, "v="))
+                            self.peer_v2 = (std.fmt.parseInt(u8, line[2..], 10) catch 0) >= 2;
+                    }
+                },
+                CMD_SYNACK => if (local != null and sid == self.sid) {
+                    self.ack_deadline = null;
+                    if (len != 0) return error.StreamRejected;
+                },
+                CMD_FIN => if (local != null and sid == self.sid) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn readable(self: *Session) !bool {
+        if (self.buffered()) return true;
+        var fd = [_]posix.pollfd{.{ .fd = self.tls.stream.handle, .events = posix.POLL.IN, .revents = 0 }};
+        return try posix.poll(&fd, 0) != 0;
+    }
+
+    fn drainIdle(self: *Session) !void {
+        // Discard late frames in bounded batches. A busy retired stream should
+        // not delay admission of a fresh stream or other idle sessions' expiry.
+        for (0..32) |_| {
+            if (!try self.readable()) return;
+            _ = try self.readStep(null);
+        }
+        if (try self.readable()) return error.StaleSessionBacklog;
+    }
+
+    noinline fn relay(self: *Session, local: posix.fd_t) !void {
+        var buf: [32768]u8 = undefined;
+        var fds = [_]posix.pollfd{
+            .{ .fd = self.tls.stream.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = local, .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            const timeout: i32 = if (self.ack_deadline) |deadline| blk: {
+                const left = deadline - nowMs();
+                if (left <= 0) return error.StreamAckTimeout;
+                break :blk @intCast(left);
+            } else -1;
+            const ready = self.buffered();
+            _ = try posix.poll(&fds, if (ready) 0 else timeout);
+            if (ready or fds[0].revents != 0) {
+                if (try self.readStep(local)) return;
+            }
+            if (fds[1].revents != 0) {
+                const n = try posix.recv(local, &buf, 0);
+                if (n == 0) {
+                    try writeFrame(self.tls, CMD_FIN, self.sid, "");
+                    return;
+                }
+                try writeDataFrame(self.tls, self.sid, buf[0..n]);
+            }
+        }
+    }
+};
+
+fn nowMs() i64 {
+    const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
+const SessionPool = struct {
+    allocator: Allocator,
+    cfg: Config,
+    mutex: std.Thread.Mutex = .{},
+    slots: std.Thread.Semaphore = .{ .permits = CONNECTION_WORKER_COUNT },
+    idle: [CONNECTION_WORKER_COUNT]?*Session = @splat(null),
+    serial: u64 = 0,
+    const idle_ms = 30000;
+
+    fn create(self: *SessionPool) !*Session {
+        const s = try self.allocator.create(Session);
+        errdefer self.allocator.destroy(s);
+        const c = self.cfg;
+        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust);
+        errdefer tls.close(self.allocator);
+        try writeAuth(tls, c.password);
+        self.mutex.lock();
+        self.serial +%= 1;
+        s.* = .{ .tls = tls, .serial = self.serial };
+        self.mutex.unlock();
+        return s;
+    }
+
+    fn take(self: *SessionPool) ?*Session {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var newest: ?usize = null;
+        for (self.idle, 0..) |entry, i| {
+            if (entry) |s| {
+                if (newest == null or s.serial > self.idle[newest.?].?.serial) newest = i;
+            }
+        }
+        const i = newest orelse return null;
+        const s = self.idle[i];
+        self.idle[i] = null;
+        return s;
+    }
+
+    fn put(self: *SessionPool, s: *Session) void {
+        self.mutex.lock();
+        for (&self.idle) |*slot| {
+            if (slot.* == null) {
+                slot.* = s;
+                self.mutex.unlock();
+                return;
+            }
+        }
+        self.mutex.unlock();
+        s.destroy(self.allocator);
+    }
+
+    fn acquire(self: *SessionPool, addr: []const u8) !*Session {
+        while (self.take()) |s| {
+            if (nowMs() - s.idle_since < idle_ms) {
+                if (s.drainIdle()) |_| {
+                    if (s.open(self.allocator, addr)) |_| return s else |_| {}
+                } else |_| {}
+            }
+            s.destroy(self.allocator);
+        }
+        const s = try self.create();
+        errdefer s.destroy(self.allocator);
+        try s.open(self.allocator, addr);
+        return s;
+    }
+
+    fn sweep(self: *SessionPool) void {
+        while (true) {
+            std.Thread.sleep(6 * std.time.ns_per_s);
+            for (0..self.idle.len) |i| {
+                self.mutex.lock();
+                const s = self.idle[i] orelse {
+                    self.mutex.unlock();
+                    continue;
+                };
+                const expired = nowMs() - s.idle_since >= idle_ms;
+                if (!expired and !(s.readable() catch true)) {
+                    self.mutex.unlock();
+                    continue;
+                }
+                self.idle[i] = null;
+                self.mutex.unlock();
+                if (!expired) {
+                    if (s.drainIdle()) |_| {
+                        self.put(s);
+                        continue;
+                    } else |_| {}
+                }
+                s.destroy(self.allocator);
+            }
+        }
+    }
+};
+
+fn handleSocks(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) !void {
     defer client.close();
+    try socketTimeouts(client.handle);
     var methods_head: [2]u8 = undefined;
     try recvAllFd(client.handle, &methods_head);
     if (methods_head[0] != 5) return error.InvalidSocksHandshake;
     var methods_buf: [255]u8 = undefined;
-    const method_count = methods_head[1];
-    try recvAllFd(client.handle, methods_buf[0..method_count]);
+    const methods = methods_buf[0..methods_head[1]];
+    try recvAllFd(client.handle, methods);
+    if (std.mem.indexOfScalar(u8, methods, 0) == null) {
+        try sendAllFd(client.handle, &.{ 5, 255 });
+        return error.NoSupportedAuthMethod;
+    }
     try sendAllFd(client.handle, &.{ 5, 0 });
-
     const target = try readSocksTarget(allocator, client);
     defer allocator.free(target.addr);
-    if (target.atyp == 3) {
-        std.log.info("proxy target {s}:{}", .{ target.addr, target.port });
-    } else {
-        std.log.info("proxy target atyp={} port={}", .{ target.atyp, target.port });
-    }
-
-    const remote = try TlsConn.connect(allocator, cfg.server_host, cfg.server_port, cfg.sni, cfg.insecure);
-    defer remote.close(allocator);
-    try writeAuth(remote, cfg.password);
-    const settings = try makeSettings(allocator);
-    defer allocator.free(settings);
-    const socks_addr = try serializeSocksAddr(allocator, target.atyp, target.addr, target.port);
-    defer allocator.free(socks_addr);
-    try writeFirstPacket(allocator, remote, settings, socks_addr);
-
-    try sendAllFd(client.handle, &.{ 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
-
-    var relay_wait_group: std.Thread.WaitGroup = .{};
-    relay_pool.spawnWg(&relay_wait_group, relayClientToRemote, .{ allocator, client.handle, remote });
-
-    remote_loop: while (true) {
-        const frame = readFrame(allocator, remote) catch |err| switch (err) {
-            error.EndOfStream => break :remote_loop,
-            else => {
-                std.log.err("read remote failed: {}", .{err});
-                break :remote_loop;
-            },
-        };
-        defer allocator.free(frame.data);
-        switch (frame.cmd) {
-            CMD_PSH => if (frame.sid == 1 and frame.data.len > 0) {
-                sendAllFd(client.handle, frame.data) catch |err| {
-                    std.log.err("send client failed: {}", .{err});
-                    break :remote_loop;
-                };
-            },
-            CMD_FIN => {
-                posix.shutdown(client.handle, .send) catch {};
-                break :remote_loop;
-            },
-            CMD_ALERT => {
-                std.log.err("server alert: {s}", .{frame.data});
-                posix.shutdown(client.handle, .send) catch {};
-                break :remote_loop;
-            },
-            CMD_HEART_REQUEST => writeFrame(remote, CMD_HEART_RESPONSE, frame.sid, "") catch |err| {
-                std.log.err("write heartbeat failed: {}", .{err});
-                break :remote_loop;
-            },
-            CMD_SYNACK, CMD_SERVER_SETTINGS, CMD_WASTE, CMD_UPDATE_PADDING_SCHEME, CMD_HEART_RESPONSE => {},
-            else => {},
-        }
-    }
-
-    posix.shutdown(client.handle, .both) catch {};
-    remote.shutdown();
-    relay_wait_group.wait();
-}
-
-fn relayClientToRemote(allocator: Allocator, fd: posix.fd_t, remote: *TlsConn) void {
-    defer remote.shutdown();
-    var buf: [8192]u8 = undefined;
-    while (true) {
-        const n = posix.recv(fd, &buf, 0) catch break;
-        if (n == 0) break;
-        writeDataFramePadded(allocator, remote, 1, buf[0..n]) catch |err| {
-            std.log.err("relay write failed: {}", .{err});
-            break;
-        };
-    }
-    writeFrame(remote, CMD_FIN, 1, "") catch {};
-}
-
-fn handleSocksThread(allocator: Allocator, client: std.net.Stream, cfg: Config, relay_pool: *std.Thread.Pool) void {
-    handleSocks(allocator, client, cfg, relay_pool) catch |err| {
-        std.log.err("connection failed: {}", .{err});
+    const addr = try serializeSocksAddr(allocator, target.atyp, target.addr, target.port);
+    defer allocator.free(addr);
+    const s = pool.acquire(addr) catch |err| {
+        sendAllFd(client.handle, &.{ 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }) catch {};
+        return err;
     };
+    errdefer s.destroy(allocator);
+    try sendAllFd(client.handle, &.{ 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
+    try s.relay(client.handle);
+    if (pool.cfg.reuse) {
+        s.idle_since = nowMs();
+        pool.put(s);
+    } else {
+        s.destroy(allocator);
+    }
+}
+
+fn socketTimeouts(fd: posix.fd_t) !void {
+    const tv: posix.timeval = .{ .sec = 10, .usec = 0 };
+    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
+    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+    try posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&@as(c_int, 1)));
+}
+
+fn handleSocksThread(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) void {
+    defer pool.slots.post();
+    handleSocks(allocator, client, pool) catch |err| std.log.err("connection failed: {}", .{err});
 }
 
 pub fn main() !void {
     const allocator = std.heap.c_allocator;
-    const cfg = try parseArgs(allocator);
+    var args_arena = std.heap.ArenaAllocator.init(allocator);
+    defer args_arena.deinit();
+    var cfg = try parseArgs(args_arena.allocator());
+    if (!cfg.insecure) cfg.trust = try @import("trust.zig").load(allocator);
+    defer cfg.trust.deinit(allocator);
 
     const listen_addr = try std.net.Address.parseIp(cfg.listen_host, cfg.listen_port);
     var server = try listen_addr.listen(.{ .reuse_address = true });
@@ -603,19 +754,22 @@ pub fn main() !void {
     });
     defer connection_pool.deinit();
 
-    var relay_pool: std.Thread.Pool = undefined;
-    try relay_pool.init(.{
-        .allocator = allocator,
-        .n_jobs = RELAY_WORKER_COUNT,
-        .stack_size = RELAY_THREAD_STACK_SIZE,
-    });
-    defer relay_pool.deinit();
+    var pool: SessionPool = .{ .allocator = allocator, .cfg = cfg };
+    if (cfg.reuse) (try std.Thread.spawn(.{}, SessionPool.sweep, .{&pool})).detach();
 
     while (true) {
-        const conn = try server.accept();
-        connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, cfg, &relay_pool }) catch |err| {
+        // Leave excess connections in the kernel backlog instead of allocating queued jobs.
+        pool.slots.wait();
+        const conn = server.accept() catch |err| {
+            pool.slots.post();
+            std.log.err("accept failed: {}", .{err});
+            std.Thread.sleep(100 * std.time.ns_per_ms);
+            continue;
+        };
+        connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pool }) catch |err| {
             std.log.err("queue connection failed: {}", .{err});
             conn.stream.close();
+            pool.slots.post();
             continue;
         };
     }
