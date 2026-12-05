@@ -4,7 +4,8 @@ const posix = std.posix;
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const Md5 = std.crypto.hash.Md5;
+const padding = @import("padding.zig");
+const dial = @import("dial.zig");
 const TlsClient = std.crypto.tls.Client;
 
 const version = build_options.version;
@@ -23,20 +24,7 @@ const CMD_HEART_RESPONSE: u8 = 9;
 const CMD_SERVER_SETTINGS: u8 = 10;
 
 const HEADER_LEN: usize = 7;
-const PADDING0_SIZE: usize = 30;
-const PADDING1_SIZE: usize = 160;
-const PADDING2_SIZE: usize = 450;
 const DEFAULT_LISTEN = "127.0.0.1:18081";
-const DEFAULT_PADDING_SCHEME =
-    "stop=8\n" ++
-    "0=30-30\n" ++
-    "1=100-400\n" ++
-    "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000\n" ++
-    "3=9-9,500-1000\n" ++
-    "4=500-1000\n" ++
-    "5=500-1000\n" ++
-    "6=500-1000\n" ++
-    "7=500-1000";
 const CONNECTION_WORKER_COUNT = 32;
 const CONNECTION_THREAD_STACK_SIZE = 384 * 1024;
 
@@ -52,6 +40,10 @@ const Config = struct {
     trust: std.crypto.Certificate.Bundle = .{},
     insecure: bool = true,
     reuse: bool = true,
+    dial_seconds: u32 = 10,
+    idle_seconds: u32 = 30,
+    check_seconds: u32 = 6,
+    min_idle: u32 = 0,
 };
 
 const SocksTarget = struct {
@@ -66,32 +58,32 @@ const TlsConn = struct {
     stream_writer: std.net.Stream.Writer,
     tls: TlsClient,
 
-    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle) !*TlsConn {
+    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
         const tls_host = if (insecure) tlsHost(server_host, sni) else if (sni.len != 0) sni else server_host;
         if (insecure and insecure_sni_disabled.load(.acquire)) {
-            return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust);
+            return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
         }
         if (insecure and tls_host.len > 0) {
-            return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust) catch |err| switch (err) {
+            return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust, end, guard) catch |err| switch (err) {
                 error.CertificateHostMismatch => {
                     std.log.warn("TLS certificate host mismatch for SNI {s}, retrying without SNI in insecure mode", .{tls_host});
                     insecure_sni_disabled.store(true, .release);
-                    return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust);
+                    return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
                 },
                 else => return err,
             };
         }
-        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust);
+        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust, end, guard);
     }
 
-    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle) !*TlsConn {
+    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
         const self = try allocator.create(TlsConn);
         errdefer allocator.destroy(self);
 
         self.* = undefined;
-        self.stream = try std.net.tcpConnectToHost(allocator, server_host, server_port);
+        self.stream = try dial.connect(allocator, server_host, server_port, end);
         errdefer self.stream.close();
-        try socketTimeouts(self.stream.handle);
+        try setNoDelay(self.stream.handle);
 
         const tls_read_buffer = try allocator.alloc(u8, TlsClient.min_buffer_len * 2);
         errdefer allocator.free(tls_read_buffer);
@@ -105,7 +97,9 @@ const TlsConn = struct {
         self.stream_reader = self.stream.reader(socket_read_buffer);
         self.stream_writer = self.stream.writer(tls_write_buffer);
 
-        self.tls = try TlsClient.init(
+        const watch = try guard.arm(self.stream.handle, end);
+        defer guard.disarm(watch);
+        self.tls = TlsClient.init(
             self.stream_reader.interface(),
             &self.stream_writer.interface,
             .{
@@ -115,11 +109,16 @@ const TlsConn = struct {
                 .write_buffer = socket_write_buffer,
                 .allow_truncation_attacks = true,
             },
-        );
+        ) catch |err| {
+            _ = try dial.remaining(end);
+            return err;
+        };
+        _ = try dial.remaining(end);
+        try socketTimeouts(self.stream.handle);
         return self;
     }
 
-    fn writeAll(self: *TlsConn, data: []const u8) !void {
+    pub fn writeAll(self: *TlsConn, data: []const u8) !void {
         try self.tls.writer.writeAll(data);
         try self.tls.writer.flush();
         try self.stream_writer.interface.flush();
@@ -153,6 +152,10 @@ fn printUsage() void {
         \\  -sni VALUE              TLS SNI
         \\  --insecure              Disable CA verification, default
         \\  --verify                Enable system CA and host verification
+        \\  --dial-timeout SEC       Total DNS, TCP and TLS setup time (default 10)
+        \\  --idle-session-timeout SEC           Idle lifetime (default 30)
+        \\  --idle-session-check-interval SEC    Idle sweep period (default 6)
+        \\  --min-idle-session N     Retain up to N already-idle sessions (default 0)
         \\  -dr, --no-reuse         Close the transport after each SOCKS stream
         \\  --version, version      Show version
         \\  -h, --help              Show help
@@ -239,6 +242,16 @@ fn parseServerUri(allocator: Allocator, value: []const u8, cfg: *Config) !void {
         const query = try query_component.toRawMaybeAlloc(allocator);
         const sni = queryValue(query, "sni");
         if (sni.len > 0) cfg.sni = try dupPercentDecoded(allocator, sni);
+        const dial_seconds = queryValue(query, "dial-timeout");
+        if (dial_seconds.len > 0) cfg.dial_seconds = try number(dial_seconds, 1, 3600, true);
+        const idle_seconds = queryValue(query, "idle-session-timeout");
+        if (idle_seconds.len > 0) cfg.idle_seconds = try number(idle_seconds, 6, 86400, true);
+        const check_seconds = queryValue(query, "idle-session-check-interval");
+        if (check_seconds.len > 0) cfg.check_seconds = try number(check_seconds, 6, 86400, true);
+        const min_idle = queryValue(query, "min-idle-session");
+        if (min_idle.len > 0) cfg.min_idle = try number(min_idle, 0, 32, false);
+        const dr = queryValue(query, "disable-reuse");
+        if (dr.len > 0) cfg.reuse = !parseBool(dr);
         const insecure = queryValue(query, "insecure");
         if (insecure.len > 0) cfg.insecure = parseBool(insecure);
     }
@@ -264,6 +277,14 @@ fn readTextFileTrimmed(allocator: Allocator, path: []const u8) ![]const u8 {
     return result;
 }
 
+fn number(text: []const u8, min: u32, max: u32, duration: bool) !u32 {
+    const digits = if (duration and std.mem.endsWith(u8, text, "s")) text[0 .. text.len - 1] else text;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidOption;
+    const n = try std.fmt.parseUnsigned(u32, digits, 10);
+    if (n < min or n > max) return error.InvalidOption;
+    return n;
+}
+
 fn parseArgs(allocator: Allocator) !Config {
     var cfg = Config{};
     var args = try std.process.argsWithAllocator(allocator);
@@ -285,6 +306,18 @@ fn parseArgs(allocator: Allocator) !Config {
             cfg.password = try readTextFileTrimmed(allocator, args.next() orelse dieUsage());
         } else if (std.mem.eql(u8, arg, "-sni") or std.mem.eql(u8, arg, "--sni")) {
             cfg.sni = try allocator.dupe(u8, args.next() orelse dieUsage());
+        } else if (std.mem.eql(u8, arg, "--resolve-host")) {
+            const h = args.next() orelse dieUsage();
+            try dial.resolverMain(allocator, h);
+            std.process.exit(0);
+        } else if (std.mem.eql(u8, arg, "--dial-timeout")) {
+            cfg.dial_seconds = try number(args.next() orelse dieUsage(), 1, 3600, true);
+        } else if (std.mem.eql(u8, arg, "--idle-session-timeout")) {
+            cfg.idle_seconds = try number(args.next() orelse dieUsage(), 6, 86400, true);
+        } else if (std.mem.eql(u8, arg, "--idle-session-check-interval")) {
+            cfg.check_seconds = try number(args.next() orelse dieUsage(), 6, 86400, true);
+        } else if (std.mem.eql(u8, arg, "--min-idle-session")) {
+            cfg.min_idle = try number(args.next() orelse dieUsage(), 0, 32, false);
         } else if (std.mem.eql(u8, arg, "-dr") or std.mem.eql(u8, arg, "--no-reuse")) {
             cfg.reuse = false;
         } else if (std.mem.eql(u8, arg, "--insecure")) {
@@ -315,13 +348,6 @@ fn tlsHost(server_host: []const u8, sni: []const u8) []const u8 {
     return host;
 }
 
-fn md5Hex(allocator: Allocator, input: []const u8) ![]u8 {
-    var digest: [Md5.digest_length]u8 = undefined;
-    Md5.hash(input, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return try allocator.dupe(u8, &hex);
-}
-
 fn appendFrame(allocator: Allocator, out: *std.ArrayList(u8), cmd: u8, sid: u32, data: []const u8) !void {
     if (data.len > std.math.maxInt(u16)) return error.FrameTooLarge;
     var header: [HEADER_LEN]u8 = undefined;
@@ -332,68 +358,49 @@ fn appendFrame(allocator: Allocator, out: *std.ArrayList(u8), cmd: u8, sid: u32,
     try out.appendSlice(allocator, data);
 }
 
-fn appendWasteFrame(allocator: Allocator, out: *std.ArrayList(u8), data_len: usize) !void {
-    if (data_len > std.math.maxInt(u16)) return error.FrameTooLarge;
-    const old_len = out.items.len;
-    try out.resize(allocator, old_len + HEADER_LEN + data_len);
-    const frame = out.items[old_len..];
-    frame[0] = CMD_WASTE;
-    std.mem.writeInt(u32, frame[1..5], 0, .big);
-    std.mem.writeInt(u16, frame[5..7], @intCast(data_len), .big);
-    @memset(frame[HEADER_LEN..], 0);
-}
-
-fn writeOpenPacket(allocator: Allocator, conn: *TlsConn, sid: u32, settings: []const u8, socks_addr: []const u8) !void {
-    var packet = std.ArrayList(u8).empty;
-    defer packet.deinit(allocator);
-    if (sid == 1) try appendFrame(allocator, &packet, CMD_SETTINGS, 0, settings);
-    try appendFrame(allocator, &packet, CMD_SYN, sid, "");
-    try appendFrame(allocator, &packet, CMD_PSH, sid, socks_addr);
-    if (sid == 1 and packet.items.len < PADDING1_SIZE and PADDING1_SIZE - packet.items.len > HEADER_LEN) {
-        try appendWasteFrame(allocator, &packet, PADDING1_SIZE - packet.items.len - HEADER_LEN);
+fn writeOpenPacket(a: Allocator, session: *Session, settings: []const u8, addr: []const u8) !void {
+    if (session.sid != 1 and session.send_padding) {
+        try writeFrame(session, CMD_SYN, session.sid, "");
+        return writeFrame(session, CMD_PSH, session.sid, addr);
     }
-    try conn.writeAll(packet.items);
+    var packet: std.ArrayList(u8) = .empty;
+    defer packet.deinit(a);
+    if (session.sid == 1) try appendFrame(a, &packet, CMD_SETTINGS, 0, settings);
+    try appendFrame(a, &packet, CMD_SYN, session.sid, "");
+    try appendFrame(a, &packet, CMD_PSH, session.sid, addr);
+    if (try session.applyPadding(packet.items)) return;
+    try session.tls.writeAll(packet.items);
 }
 
-fn writeFrame(conn: *TlsConn, cmd: u8, sid: u32, data: []const u8) !void {
+fn writeFrame(session: *Session, cmd: u8, sid: u32, data: []const u8) !void {
     if (data.len > std.math.maxInt(u16)) return error.FrameTooLarge;
     var header: [HEADER_LEN]u8 = undefined;
     header[0] = cmd;
     std.mem.writeInt(u32, header[1..5], sid, .big);
     std.mem.writeInt(u16, header[5..7], @intCast(data.len), .big);
+    if (session.nextPlan()) |plan| {
+        if (plan.len != 0) {
+            var packet: std.ArrayList(u8) = .empty;
+            defer packet.deinit(session.allocator);
+            try packet.appendSlice(session.allocator, &header);
+            try packet.appendSlice(session.allocator, data);
+            return padding.write(session.allocator, session.tls, plan, packet.items);
+        }
+    }
+    const conn = session.tls;
     try conn.tls.writer.writeAll(&header);
     if (data.len > 0) try conn.tls.writer.writeAll(data);
     try conn.tls.writer.flush();
     try conn.stream_writer.interface.flush();
 }
 
-fn writeDataFrame(conn: *TlsConn, sid: u32, data: []const u8) !void {
-    if (sid != 1 or data.len + 2 * HEADER_LEN >= PADDING2_SIZE)
-        return writeFrame(conn, CMD_PSH, sid, data);
-    var packet: [PADDING2_SIZE]u8 = @splat(0);
-    packet[0] = CMD_PSH;
-    std.mem.writeInt(u32, packet[1..5], sid, .big);
-    std.mem.writeInt(u16, packet[5..7], @intCast(data.len), .big);
-    @memcpy(packet[HEADER_LEN..][0..data.len], data);
-    const offset = HEADER_LEN + data.len;
-    std.mem.writeInt(u16, packet[offset + 5 ..][0..2], @intCast(packet.len - offset - HEADER_LEN), .big);
-    try conn.writeAll(&packet);
-}
-
-fn writeAuth(conn: *TlsConn, password: []const u8) !void {
-    var hash: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(password, &hash, .{});
-    var auth: [34 + PADDING0_SIZE]u8 = undefined;
-    @memcpy(auth[0..32], &hash);
-    std.mem.writeInt(u16, auth[32..34], PADDING0_SIZE, .big);
+fn writeAuth(a: Allocator, conn: *TlsConn, password: []const u8, length: u16) !void {
+    const auth = try a.alloc(u8, 34 + @as(usize, length));
+    defer a.free(auth);
+    Sha256.hash(password, auth[0..32], .{});
+    std.mem.writeInt(u16, auth[32..34], length, .big);
     @memset(auth[34..], 0);
-    try conn.writeAll(&auth);
-}
-
-fn makeSettings(allocator: Allocator) ![]u8 {
-    const padding_md5 = try md5Hex(allocator, DEFAULT_PADDING_SCHEME);
-    defer allocator.free(padding_md5);
-    return try std.fmt.allocPrint(allocator, "v=2\nclient={s}\npadding-md5={s}", .{ client_name, padding_md5 });
+    try conn.writeAll(auth);
 }
 
 fn serializeSocksAddr(allocator: Allocator, atyp: u8, addr: []const u8, port: u16) ![]u8 {
@@ -468,6 +475,12 @@ fn readSocksTarget(allocator: Allocator, stream: std.net.Stream) !SocksTarget {
 // on that single owner, including when local and remote data are both ready.
 const Session = struct {
     tls: *TlsConn,
+    allocator: Allocator,
+    factory: *padding.Factory,
+    md5: [32]u8,
+    update: std.ArrayList(u8) = .empty,
+    packet: u32 = 0,
+    send_padding: bool = true,
     serial: u64,
     sid: u32 = 0,
     idle_since: i64 = 0,
@@ -479,15 +492,30 @@ const Session = struct {
     settings: [128]u8 = undefined,
 
     fn destroy(self: *Session, a: Allocator) void {
+        self.update.deinit(a);
         self.tls.close(a);
         a.destroy(self);
     }
 
+    fn nextPlan(self: *Session) ?padding.Plan {
+        if (!self.send_padding) return null;
+        self.packet += 1;
+        const plan = self.factory.next(self.packet);
+        if (plan == null) self.send_padding = false;
+        return plan;
+    }
+    fn applyPadding(self: *Session, bytes: []const u8) !bool {
+        const plan = self.nextPlan() orelse return false;
+        if (plan.len == 0) return false;
+        try padding.write(self.allocator, self.tls, plan, bytes);
+        return true;
+    }
+
     fn open(self: *Session, a: Allocator, addr: []const u8) !void {
         self.sid = std.math.add(u32, self.sid, 1) catch return error.StreamIdExhausted;
-        const settings = if (self.sid == 1) try makeSettings(a) else "";
+        const settings = if (self.sid == 1) try std.fmt.allocPrint(a, "v=2\nclient={s}\npadding-md5={s}", .{ client_name, self.md5 }) else "";
         defer if (self.sid == 1) a.free(settings);
-        try writeOpenPacket(a, self.tls, self.sid, settings, addr);
+        try writeOpenPacket(a, self, settings, addr);
         self.ack_deadline = if (self.sid > 1 and self.peer_v2) nowMs() + 3000 else null;
     }
 
@@ -514,7 +542,9 @@ const Session = struct {
             const len = std.mem.readInt(u16, self.header[5..7], .big);
             const n = @min(self.remaining, reader.bufferedLen());
             const data = reader.buffered()[0..n];
-            if (cmd == CMD_PSH and sid == self.sid and n != 0) {
+            if (cmd == CMD_UPDATE_PADDING_SCHEME) {
+                try self.update.appendSlice(self.allocator, data);
+            } else if (cmd == CMD_PSH and sid == self.sid and n != 0) {
                 if (local) |fd| try sendAllFd(fd, data);
             } else if (cmd == CMD_SERVER_SETTINGS and len <= self.settings.len) {
                 @memcpy(self.settings[len - self.remaining ..][0..n], data);
@@ -524,8 +554,15 @@ const Session = struct {
             if (self.remaining != 0) break;
             self.header_used = 0;
             switch (cmd) {
+                CMD_UPDATE_PADDING_SCHEME => {
+                    self.factory.update(self.allocator, self.update.items) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => std.log.warn("invalid server padding scheme: {}", .{err}),
+                    };
+                    self.update.clearAndFree(self.allocator);
+                },
                 CMD_ALERT => return error.SessionAlert,
-                CMD_HEART_REQUEST => try writeFrame(self.tls, CMD_HEART_RESPONSE, sid, ""),
+                CMD_HEART_REQUEST => try writeFrame(self, CMD_HEART_RESPONSE, sid, ""),
                 CMD_SERVER_SETTINGS => if (len <= self.settings.len) {
                     var lines = std.mem.tokenizeAny(u8, self.settings[0..len], "\r\n");
                     while (lines.next()) |line| {
@@ -580,10 +617,10 @@ const Session = struct {
             if (fds[1].revents != 0) {
                 const n = try posix.recv(local, &buf, 0);
                 if (n == 0) {
-                    try writeFrame(self.tls, CMD_FIN, self.sid, "");
+                    try writeFrame(self, CMD_FIN, self.sid, "");
                     return;
                 }
-                try writeDataFrame(self.tls, self.sid, buf[0..n]);
+                try writeFrame(self, CMD_PSH, self.sid, buf[0..n]);
             }
         }
     }
@@ -601,18 +638,29 @@ const SessionPool = struct {
     slots: std.Thread.Semaphore = .{ .permits = CONNECTION_WORKER_COUNT },
     idle: [CONNECTION_WORKER_COUNT]?*Session = @splat(null),
     serial: u64 = 0,
-    const idle_ms = 30000;
+    padding_factory: padding.Factory,
+    handshakes: dial.Handshakes = .{},
+    fn retainIdle(self: *SessionPool, s: *Session) bool {
+        var newer: usize = 0;
+        for (self.idle) |item| {
+            if (item) |other| {
+                if (other.serial > s.serial) newer += 1;
+            }
+        }
+        return newer < self.cfg.min_idle;
+    }
 
     fn create(self: *SessionPool) !*Session {
         const s = try self.allocator.create(Session);
         errdefer self.allocator.destroy(s);
         const c = self.cfg;
-        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust);
+        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust, nowMs() + @as(i64, c.dial_seconds) * 1000, &self.handshakes);
         errdefer tls.close(self.allocator);
-        try writeAuth(tls, c.password);
+        const policy = self.padding_factory.auth();
+        try writeAuth(self.allocator, tls, c.password, policy.length);
         self.mutex.lock();
         self.serial +%= 1;
-        s.* = .{ .tls = tls, .serial = self.serial };
+        s.* = .{ .tls = tls, .serial = self.serial, .allocator = self.allocator, .md5 = policy.md5, .factory = &self.padding_factory };
         self.mutex.unlock();
         return s;
     }
@@ -628,6 +676,7 @@ const SessionPool = struct {
         }
         const i = newest orelse return null;
         const s = self.idle[i];
+        if (self.retainIdle(s.?)) s.?.idle_since = nowMs();
         self.idle[i] = null;
         return s;
     }
@@ -647,7 +696,7 @@ const SessionPool = struct {
 
     fn acquire(self: *SessionPool, addr: []const u8) !*Session {
         while (self.take()) |s| {
-            if (nowMs() - s.idle_since < idle_ms) {
+            if (nowMs() - s.idle_since < @as(i64, self.cfg.idle_seconds) * 1000) {
                 if (s.drainIdle()) |_| {
                     if (s.open(self.allocator, addr)) |_| return s else |_| {}
                 } else |_| {}
@@ -662,14 +711,14 @@ const SessionPool = struct {
 
     fn sweep(self: *SessionPool) void {
         while (true) {
-            std.Thread.sleep(6 * std.time.ns_per_s);
+            std.Thread.sleep(@as(u64, self.cfg.check_seconds) * std.time.ns_per_s);
             for (0..self.idle.len) |i| {
                 self.mutex.lock();
                 const s = self.idle[i] orelse {
                     self.mutex.unlock();
                     continue;
                 };
-                const expired = nowMs() - s.idle_since >= idle_ms;
+                const expired = nowMs() - s.idle_since >= @as(i64, self.cfg.idle_seconds) * 1000 and !self.retainIdle(s);
                 if (!expired and !(s.readable() catch true)) {
                     self.mutex.unlock();
                     continue;
@@ -691,6 +740,7 @@ const SessionPool = struct {
 fn handleSocks(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) !void {
     defer client.close();
     try socketTimeouts(client.handle);
+    try setNoDelay(client.handle);
     var methods_head: [2]u8 = undefined;
     try recvAllFd(client.handle, &methods_head);
     if (methods_head[0] != 5) return error.InvalidSocksHandshake;
@@ -725,6 +775,9 @@ fn socketTimeouts(fd: posix.fd_t) !void {
     const tv: posix.timeval = .{ .sec = 10, .usec = 0 };
     try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
     try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+}
+
+fn setNoDelay(fd: posix.fd_t) !void {
     try posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, std.mem.asBytes(&@as(c_int, 1)));
 }
 
@@ -754,7 +807,8 @@ pub fn main() !void {
     });
     defer connection_pool.deinit();
 
-    var pool: SessionPool = .{ .allocator = allocator, .cfg = cfg };
+    var pool: SessionPool = .{ .allocator = allocator, .cfg = cfg, .padding_factory = try padding.Factory.init(allocator) };
+    (try std.Thread.spawn(.{}, dial.Handshakes.run, .{&pool.handshakes})).detach();
     if (cfg.reuse) (try std.Thread.spawn(.{}, SessionPool.sweep, .{&pool})).detach();
 
     while (true) {

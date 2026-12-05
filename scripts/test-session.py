@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
+# Fixed sizes make the updated policy observable across physical sessions.
+SCHEME = b'stop=4\n0=41-41\n1=222-222\n2=256-256,c,900-900\n3=72-72'
 HEADER = struct.Struct('!BIH')
 
 def readn(sock, n):
@@ -34,6 +36,7 @@ class Peer:
         self.context = context
         self.events = queue.Queue()
         self.errors = []
+        self.waste = set()
         self.listener = socket.create_server(('127.0.0.1', 0))
         self.listener.settimeout(.2)
         self.running = True
@@ -57,7 +60,9 @@ class Peer:
             with self.context.wrap_socket(raw, server_side=True) as s:
                 s.settimeout(45)
                 assert readn(s, 32) == hashlib.sha256(b'test').digest()
-                readn(s, int.from_bytes(readn(s, 2), 'big'))
+                auth_len = int.from_bytes(readn(s, 2), 'big')
+                assert auth_len == (30 if number == 1 else 41), (number, auth_len)
+                readn(s, auth_len)
                 settings = False
                 addresses = set()
                 while True:
@@ -66,7 +71,15 @@ class Peer:
                     if cmd == 4:
                         assert not settings
                         settings = True
-                        s.sendall(frame(10, 0, b'v=2'))
+                        if number == 1:
+                            update = frame(6, 0, SCHEME)
+                            s.sendall(update[:13])
+                            s.sendall(update[13:] + frame(10, 0, b'v=2'))
+                        else:
+                            assert b'padding-md5=' + hashlib.md5(SCHEME).hexdigest().encode() in data
+                            s.sendall(frame(10, 0, b'v=2'))
+                    elif cmd == 0:
+                        self.waste.add((number,length))
                     elif cmd == 1:
                         assert settings
                         addresses.add(sid)
@@ -149,6 +162,8 @@ class SessionTest(unittest.TestCase):
             request(b'remote-fin')
             peer.expect(('open', 3, 1))
             self.assertFalse(peer.errors,peer.errors)
+            # Packet 2 on session 2 is a 7-byte PSH header plus 'remote-fin'.
+            self.assertIn((2, 256 - 7 - len(b'remote-fin') - 7), peer.waste)
 
 if __name__=='__main__':
     unittest.main()
