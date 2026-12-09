@@ -28,8 +28,6 @@ const DEFAULT_LISTEN = "127.0.0.1:18081";
 const CONNECTION_WORKER_COUNT = 32;
 const CONNECTION_THREAD_STACK_SIZE = 384 * 1024;
 
-var insecure_sni_disabled = std.atomic.Value(bool).init(false);
-
 const Config = struct {
     listen_host: []const u8 = "127.0.0.1",
     listen_port: u16 = 18081,
@@ -58,16 +56,16 @@ const TlsConn = struct {
     stream_writer: std.net.Stream.Writer,
     tls: TlsClient,
 
-    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
+    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes, sni_disabled: *std.atomic.Value(bool)) !*TlsConn {
         const tls_host = if (insecure) tlsHost(server_host, sni) else if (sni.len != 0) sni else server_host;
-        if (insecure and insecure_sni_disabled.load(.acquire)) {
+        if (insecure and sni_disabled.load(.acquire)) {
             return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
         }
         if (insecure and tls_host.len > 0) {
             return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust, end, guard) catch |err| switch (err) {
                 error.CertificateHostMismatch => {
                     std.log.warn("TLS certificate host mismatch for SNI {s}, retrying without SNI in insecure mode", .{tls_host});
-                    insecure_sni_disabled.store(true, .release);
+                    sni_disabled.store(true, .release);
                     return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
                 },
                 else => return err,
@@ -285,14 +283,58 @@ fn number(text: []const u8, min: u32, max: u32, duration: bool) !u32 {
     return n;
 }
 
-fn parseArgs(allocator: Allocator) !Config {
+const JsonEndpoint = struct {
+    listen: []const u8,
+    server: []const u8,
+    password: []const u8,
+    sni: []const u8 = "",
+    insecure: bool = true,
+    reuse: bool = true,
+    dial_timeout: u32 = 10,
+    idle_session_timeout: u32 = 30,
+    idle_session_check_interval: u32 = 6,
+    min_idle_session: u32 = 0,
+};
+
+const JsonConfigFile = struct {
+    endpoints: []JsonEndpoint,
+};
+
+fn parseConfigJson(allocator: Allocator, raw: []const u8) ![]Config {
+    const parsed = try std.json.parseFromSlice(JsonConfigFile, allocator, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    if (parsed.value.endpoints.len == 0) return error.EmptyConfig;
+
+    var list = try allocator.alloc(Config, parsed.value.endpoints.len);
+    for (parsed.value.endpoints, 0..) |ep, i| {
+        var cfg = Config{};
+        try parseListen(allocator, ep.listen, &cfg);
+        try parseServerAddr(allocator, ep.server, &cfg);
+        cfg.password = try allocator.dupe(u8, ep.password);
+        cfg.sni = try allocator.dupe(u8, ep.sni);
+        cfg.insecure = ep.insecure;
+        cfg.reuse = ep.reuse;
+        cfg.dial_seconds = std.math.clamp(ep.dial_timeout, 1, 3600);
+        cfg.idle_seconds = std.math.clamp(ep.idle_session_timeout, 6, 86400);
+        cfg.check_seconds = std.math.clamp(ep.idle_session_check_interval, 6, 86400);
+        cfg.min_idle = std.math.clamp(ep.min_idle_session, 0, 32);
+        if (cfg.server_host.len == 0 or cfg.password.len == 0) return error.InvalidConfig;
+        list[i] = cfg;
+    }
+    return list;
+}
+
+fn parseArgsMulti(allocator: Allocator) ![]Config {
     var cfg = Config{};
+    var config_path: ?[]const u8 = null;
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
     _ = args.next();
 
     while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--listen")) {
+        if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--config")) {
+            config_path = try allocator.dupe(u8, args.next() orelse dieUsage());
+        } else if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--listen")) {
             parseListen(allocator, args.next() orelse dieUsage(), &cfg) catch dieUsage();
         } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--server-uri")) {
             try parseServerUri(allocator, args.next() orelse dieUsage(), &cfg);
@@ -335,8 +377,15 @@ fn parseArgs(allocator: Allocator) !Config {
         }
     }
 
+    if (config_path) |path| {
+        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 4 * 1024 * 1024);
+        return try parseConfigJson(allocator, raw);
+    }
+
     if (cfg.server_host.len == 0 or cfg.password.len == 0) dieUsage();
-    return cfg;
+    const list = try allocator.alloc(Config, 1);
+    list[0] = cfg;
+    return list;
 }
 
 fn tlsHost(server_host: []const u8, sni: []const u8) []const u8 {
@@ -635,11 +684,12 @@ const SessionPool = struct {
     allocator: Allocator,
     cfg: Config,
     mutex: std.Thread.Mutex = .{},
-    slots: std.Thread.Semaphore = .{ .permits = CONNECTION_WORKER_COUNT },
+    slots: *std.Thread.Semaphore,
     idle: [CONNECTION_WORKER_COUNT]?*Session = @splat(null),
     serial: u64 = 0,
     padding_factory: padding.Factory,
-    handshakes: dial.Handshakes = .{},
+    handshakes: *dial.Handshakes,
+    insecure_sni_disabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fn retainIdle(self: *SessionPool, s: *Session) bool {
         var newer: usize = 0;
         for (self.idle) |item| {
@@ -654,7 +704,7 @@ const SessionPool = struct {
         const s = try self.allocator.create(Session);
         errdefer self.allocator.destroy(s);
         const c = self.cfg;
-        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust, nowMs() + @as(i64, c.dial_seconds) * 1000, &self.handshakes);
+        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust, nowMs() + @as(i64, c.dial_seconds) * 1000, self.handshakes, &self.insecure_sni_disabled);
         errdefer tls.close(self.allocator);
         const policy = self.padding_factory.auth();
         try writeAuth(self.allocator, tls, c.password, policy.length);
@@ -709,33 +759,40 @@ const SessionPool = struct {
         return s;
     }
 
-    fn sweep(self: *SessionPool) void {
-        while (true) {
-            std.Thread.sleep(@as(u64, self.cfg.check_seconds) * std.time.ns_per_s);
-            for (0..self.idle.len) |i| {
-                self.mutex.lock();
-                const s = self.idle[i] orelse {
-                    self.mutex.unlock();
-                    continue;
-                };
-                const expired = nowMs() - s.idle_since >= @as(i64, self.cfg.idle_seconds) * 1000 and !self.retainIdle(s);
-                if (!expired and !(s.readable() catch true)) {
-                    self.mutex.unlock();
-                    continue;
-                }
-                self.idle[i] = null;
+    fn sweepOnce(self: *SessionPool) void {
+        if (!self.cfg.reuse) return;
+        for (0..self.idle.len) |i| {
+            self.mutex.lock();
+            const s = self.idle[i] orelse {
                 self.mutex.unlock();
-                if (!expired) {
-                    if (s.drainIdle()) |_| {
-                        self.put(s);
-                        continue;
-                    } else |_| {}
-                }
-                s.destroy(self.allocator);
+                continue;
+            };
+            const expired = nowMs() - s.idle_since >= @as(i64, self.cfg.idle_seconds) * 1000 and !self.retainIdle(s);
+            if (!expired and !(s.readable() catch true)) {
+                self.mutex.unlock();
+                continue;
             }
+            self.idle[i] = null;
+            self.mutex.unlock();
+            if (!expired) {
+                if (s.drainIdle()) |_| {
+                    self.put(s);
+                    continue;
+                } else |_| {}
+            }
+            s.destroy(self.allocator);
         }
     }
 };
+
+fn sweepAllPools(pools: []SessionPool, interval_seconds: u32) void {
+    while (true) {
+        std.Thread.sleep(@as(u64, interval_seconds) * std.time.ns_per_s);
+        for (pools) |*p| {
+            p.sweepOnce();
+        }
+    }
+}
 
 fn handleSocks(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) !void {
     defer client.close();
@@ -790,14 +847,50 @@ pub fn main() !void {
     const allocator = std.heap.c_allocator;
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
-    var cfg = try parseArgs(args_arena.allocator());
-    if (!cfg.insecure) cfg.trust = try @import("trust.zig").load(allocator);
-    defer cfg.trust.deinit(allocator);
+    const configs = try parseArgsMulti(args_arena.allocator());
 
-    const listen_addr = try std.net.Address.parseIp(cfg.listen_host, cfg.listen_port);
-    var server = try listen_addr.listen(.{ .reuse_address = true });
-    defer server.deinit();
-    std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={}", .{ client_name, cfg.listen_host, cfg.listen_port, cfg.server_host, cfg.server_port, cfg.sni, cfg.insecure });
+    var need_trust = false;
+    var any_reuse = false;
+    var min_check: u32 = 86400;
+    for (configs) |c| {
+        if (!c.insecure) need_trust = true;
+        if (c.reuse) {
+            any_reuse = true;
+            if (c.check_seconds < min_check) min_check = c.check_seconds;
+        }
+    }
+    var shared_trust: std.crypto.Certificate.Bundle = .{};
+    if (need_trust) shared_trust = try @import("trust.zig").load(allocator);
+    defer if (need_trust) shared_trust.deinit(allocator);
+
+    var shared_slots: std.Thread.Semaphore = .{ .permits = CONNECTION_WORKER_COUNT };
+    var shared_handshakes: dial.Handshakes = .{};
+    (try std.Thread.spawn(.{}, dial.Handshakes.run, .{&shared_handshakes})).detach();
+
+    const pools = try allocator.alloc(SessionPool, configs.len);
+    const servers = try allocator.alloc(std.net.Server, configs.len);
+    const pfds = try allocator.alloc(posix.pollfd, configs.len);
+
+    for (configs, 0..) |c, i| {
+        var cfg_copy = c;
+        if (!cfg_copy.insecure) cfg_copy.trust = shared_trust;
+        pools[i] = .{
+            .allocator = allocator,
+            .cfg = cfg_copy,
+            .slots = &shared_slots,
+            .padding_factory = try padding.Factory.init(allocator),
+            .handshakes = &shared_handshakes,
+        };
+        const listen_addr = try std.net.Address.parseIp(cfg_copy.listen_host, cfg_copy.listen_port);
+        servers[i] = try listen_addr.listen(.{ .reuse_address = true });
+        pfds[i] = .{ .fd = servers[i].stream.handle, .events = posix.POLL.IN, .revents = 0 };
+        if (configs.len <= 8) {
+            std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={}", .{ client_name, cfg_copy.listen_host, cfg_copy.listen_port, cfg_copy.server_host, cfg_copy.server_port, cfg_copy.sni, cfg_copy.insecure });
+        }
+    }
+    if (configs.len > 8) {
+        std.log.info("{s} listening on {} endpoints", .{ client_name, configs.len });
+    }
 
     var connection_pool: std.Thread.Pool = undefined;
     try connection_pool.init(.{
@@ -807,24 +900,69 @@ pub fn main() !void {
     });
     defer connection_pool.deinit();
 
-    var pool: SessionPool = .{ .allocator = allocator, .cfg = cfg, .padding_factory = try padding.Factory.init(allocator) };
-    (try std.Thread.spawn(.{}, dial.Handshakes.run, .{&pool.handshakes})).detach();
-    if (cfg.reuse) (try std.Thread.spawn(.{}, SessionPool.sweep, .{&pool})).detach();
+    if (any_reuse) (try std.Thread.spawn(.{}, sweepAllPools, .{ pools, min_check })).detach();
 
-    while (true) {
-        // Leave excess connections in the kernel backlog instead of allocating queued jobs.
-        pool.slots.wait();
-        const conn = server.accept() catch |err| {
-            pool.slots.post();
-            std.log.err("accept failed: {}", .{err});
-            std.Thread.sleep(100 * std.time.ns_per_ms);
-            continue;
-        };
-        connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pool }) catch |err| {
-            std.log.err("queue connection failed: {}", .{err});
-            conn.stream.close();
-            pool.slots.post();
-            continue;
-        };
+    if (configs.len == 1) {
+        while (true) {
+            shared_slots.wait();
+            const conn = servers[0].accept() catch |err| {
+                shared_slots.post();
+                std.log.err("accept failed: {}", .{err});
+                std.Thread.sleep(100 * std.time.ns_per_ms);
+                continue;
+            };
+            connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pools[0] }) catch |err| {
+                std.log.err("queue connection failed: {}", .{err});
+                conn.stream.close();
+                shared_slots.post();
+                continue;
+            };
+        }
+    } else {
+        while (true) {
+            _ = posix.poll(pfds, -1) catch |err| {
+                if (err == error.Interrupted) continue;
+                std.log.err("poll failed: {}", .{err});
+                std.Thread.sleep(50 * std.time.ns_per_ms);
+                continue;
+            };
+            for (pfds, 0..) |*pfd, i| {
+                if ((pfd.revents & posix.POLL.IN) == 0) continue;
+                pfd.revents = 0;
+                shared_slots.wait();
+                const conn = servers[i].accept() catch |err| {
+                    shared_slots.post();
+                    std.log.err("accept failed on endpoint {}: {}", .{ i, err });
+                    continue;
+                };
+                connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pools[i] }) catch |err| {
+                    std.log.err("queue connection failed: {}", .{err});
+                    conn.stream.close();
+                    shared_slots.post();
+                    continue;
+                };
+            }
+        }
     }
+}
+
+test "parseConfigJson parses multi-endpoint config" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const raw =
+        \\{"endpoints":[
+        \\  {"listen":"127.0.0.1:24001","server":"a.example.com:443","password":"p1","sni":"s1.example.com","insecure":true,"reuse":false,"dial_timeout":5},
+        \\  {"listen":"127.0.0.1:24002","server":"b.example.com:8443","password":"p2","insecure":false}
+        \\]}
+    ;
+    const cfgs = try parseConfigJson(arena.allocator(), raw);
+    try std.testing.expectEqual(@as(usize, 2), cfgs.len);
+    try std.testing.expectEqual(@as(u16, 24001), cfgs[0].listen_port);
+    try std.testing.expectEqualStrings("a.example.com", cfgs[0].server_host);
+    try std.testing.expectEqual(false, cfgs[0].reuse);
+    try std.testing.expectEqual(@as(u32, 5), cfgs[0].dial_seconds);
+    try std.testing.expectEqual(@as(u16, 24002), cfgs[1].listen_port);
+    try std.testing.expectEqual(@as(u16, 8443), cfgs[1].server_port);
+    try std.testing.expectEqual(false, cfgs[1].insecure);
+    try std.testing.expectEqual(true, cfgs[1].reuse);
 }
