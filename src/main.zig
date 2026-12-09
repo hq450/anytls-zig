@@ -45,10 +45,13 @@ const Config = struct {
 };
 
 const SocksTarget = struct {
+    cmd: u8,
     atyp: u8,
     addr: []u8,
     port: u16,
 };
+
+const UOT_V2_MAGIC_ADDR = "sp.v2.udp-over-tcp.arpa";
 
 const TlsConn = struct {
     stream: std.net.Stream,
@@ -499,7 +502,8 @@ fn sendAllFd(fd: posix.fd_t, data: []const u8) !void {
 fn readSocksTarget(allocator: Allocator, stream: std.net.Stream) !SocksTarget {
     var head: [4]u8 = undefined;
     try recvAllFd(stream.handle, &head);
-    if (head[0] != 5 or head[1] != 1) return error.InvalidSocksRequest;
+    if (head[0] != 5 or (head[1] != 1 and head[1] != 3)) return error.InvalidSocksRequest;
+    const cmd = head[1];
     const atyp = head[3];
     const addr_len: usize = switch (atyp) {
         1 => 4,
@@ -516,7 +520,7 @@ fn readSocksTarget(allocator: Allocator, stream: std.net.Stream) !SocksTarget {
     try recvAllFd(stream.handle, addr);
     var port_buf: [2]u8 = undefined;
     try recvAllFd(stream.handle, &port_buf);
-    return .{ .atyp = atyp, .addr = addr, .port = std.mem.readInt(u16, &port_buf, .big) };
+    return .{ .cmd = cmd, .atyp = atyp, .addr = addr, .port = std.mem.readInt(u16, &port_buf, .big) };
 }
 
 // Only an active SOCKS handler or the idle sweeper owns a session at a time.
@@ -575,6 +579,11 @@ const Session = struct {
     // Consume one TLS buffer, carrying a partial header/payload into the next
     // poll. Late data and FIN from a previous stream never reach its successor.
     fn readStep(self: *Session, local: ?posix.fd_t) !bool {
+        return self.readStepSink(local, null);
+    }
+
+    fn readStepSink(self: *Session, local: ?posix.fd_t, sink: ?*std.ArrayList(u8)) !bool {
+        const active = (local != null or sink != null);
         const reader = &self.tls.tls.reader;
         if (reader.bufferedLen() == 0) try reader.fillMore();
         while (reader.bufferedLen() != 0) {
@@ -594,7 +603,11 @@ const Session = struct {
             if (cmd == CMD_UPDATE_PADDING_SCHEME) {
                 try self.update.appendSlice(self.allocator, data);
             } else if (cmd == CMD_PSH and sid == self.sid and n != 0) {
-                if (local) |fd| try sendAllFd(fd, data);
+                if (sink) |buf_out| {
+                    try buf_out.appendSlice(self.allocator, data);
+                } else if (local) |fd| {
+                    try sendAllFd(fd, data);
+                }
             } else if (cmd == CMD_SERVER_SETTINGS and len <= self.settings.len) {
                 @memcpy(self.settings[len - self.remaining ..][0..n], data);
             }
@@ -619,11 +632,11 @@ const Session = struct {
                             self.peer_v2 = (std.fmt.parseInt(u8, line[2..], 10) catch 0) >= 2;
                     }
                 },
-                CMD_SYNACK => if (local != null and sid == self.sid) {
+                CMD_SYNACK => if (active and sid == self.sid) {
                     self.ack_deadline = null;
                     if (len != 0) return error.StreamRejected;
                 },
-                CMD_FIN => if (local != null and sid == self.sid) return true,
+                CMD_FIN => if (active and sid == self.sid) return true,
                 else => {},
             }
         }
@@ -673,7 +686,171 @@ const Session = struct {
             }
         }
     }
+
+    noinline fn relayUdp(self: *Session, ctrl_fd: posix.fd_t, udp_fd: posix.fd_t) !void {
+        var udp_buf: [65535]u8 = undefined;
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(self.allocator);
+        var uot_rx: std.ArrayList(u8) = .empty;
+        defer uot_rx.deinit(self.allocator);
+        var peer_addr: posix.sockaddr.storage = undefined;
+        var peer_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+        var has_peer = false;
+
+        var fds = [_]posix.pollfd{
+            .{ .fd = self.tls.stream.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = udp_fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = ctrl_fd, .events = posix.POLL.IN, .revents = 0 },
+        };
+        while (true) {
+            const timeout: i32 = if (self.ack_deadline) |deadline| blk: {
+                const left = deadline - nowMs();
+                if (left <= 0) return error.StreamAckTimeout;
+                break :blk @intCast(left);
+            } else -1;
+            const ready = self.buffered();
+            _ = try posix.poll(&fds, if (ready) 0 else timeout);
+
+            if (ready or fds[0].revents != 0) {
+                const fin = try self.readStepSink(null, &uot_rx);
+                if (has_peer and uot_rx.items.len > 0) {
+                    try flushUotToSocksUdp(self.allocator, &uot_rx, &out_buf, udp_fd, @ptrCast(&peer_addr), peer_len);
+                }
+                if (fin) return;
+            }
+            if (fds[1].revents != 0) {
+                var from_addr: posix.sockaddr.storage = undefined;
+                var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+                const n = posix.recvfrom(udp_fd, &udp_buf, 0, @ptrCast(&from_addr), &from_len) catch |err| switch (err) {
+                    error.WouldBlock => 0,
+                    else => return err,
+                };
+                if (n > 0) {
+                    peer_addr = from_addr;
+                    peer_len = from_len;
+                    has_peer = true;
+                    if (encodeSocksUdpToUotV2(self.allocator, udp_buf[0..n], &out_buf)) |_| {
+                        if (out_buf.items.len > 0) {
+                            try writeFrame(self, CMD_PSH, self.sid, out_buf.items);
+                        }
+                    } else |_| {}
+                }
+            }
+            if (fds[2].revents != 0) {
+                var ctrl_byte: [16]u8 = undefined;
+                const cn = posix.recv(ctrl_fd, &ctrl_byte, 0) catch 0;
+                if (cn == 0) {
+                    try writeFrame(self, CMD_FIN, self.sid, "");
+                    return;
+                }
+            }
+        }
+    }
 };
+
+fn encodeSocksUdpToUotV2(allocator: Allocator, pkt: []const u8, out: *std.ArrayList(u8)) !void {
+    out.clearRetainingCapacity();
+    // SOCKS5 UDP header: RSV(2) + FRAG(1) + ATYP(1) + DST.ADDR + DST.PORT(2) + DATA
+    if (pkt.len < 7) return error.InvalidUdpPacket;
+    if (pkt[2] != 0) return error.FragmentedUdpUnsupported;
+    const socks_atyp = pkt[3];
+    const uot_atyp: u8 = switch (socks_atyp) {
+        1 => 0, // IPv4
+        4 => 1, // IPv6
+        3 => 2, // FQDN
+        else => return error.UnsupportedAddressType,
+    };
+    var pos: usize = 4;
+    const addr_slice: []const u8 = switch (socks_atyp) {
+        1 => blk: {
+            if (pkt.len < pos + 4 + 2) return error.InvalidUdpPacket;
+            const s = pkt[pos .. pos + 4];
+            pos += 4;
+            break :blk s;
+        },
+        4 => blk: {
+            if (pkt.len < pos + 16 + 2) return error.InvalidUdpPacket;
+            const s = pkt[pos .. pos + 16];
+            pos += 16;
+            break :blk s;
+        },
+        3 => blk: {
+            if (pkt.len < pos + 1) return error.InvalidUdpPacket;
+            const dlen: usize = pkt[pos];
+            if (pkt.len < pos + 1 + dlen + 2) return error.InvalidUdpPacket;
+            const s = pkt[pos .. pos + 1 + dlen];
+            pos += 1 + dlen;
+            break :blk s;
+        },
+        else => return error.UnsupportedAddressType,
+    };
+    const port_slice = pkt[pos .. pos + 2];
+    pos += 2;
+    const payload = pkt[pos..];
+    if (payload.len > std.math.maxInt(u16)) return error.FrameTooLarge;
+
+    try out.append(allocator, uot_atyp);
+    try out.appendSlice(allocator, addr_slice);
+    try out.appendSlice(allocator, port_slice);
+    var len_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_buf, @intCast(payload.len), .big);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, payload);
+}
+
+fn flushUotToSocksUdp(allocator: Allocator, rx: *std.ArrayList(u8), out: *std.ArrayList(u8), udp_fd: posix.fd_t, peer: *const posix.sockaddr, peer_len: posix.socklen_t) !void {
+    var consumed: usize = 0;
+    const data = rx.items;
+    while (consumed < data.len) {
+        const rem = data[consumed..];
+        if (rem.len < 1) break;
+        const uot_atyp = rem[0];
+        const socks_atyp: u8 = switch (uot_atyp) {
+            0 => 1, // IPv4
+            1 => 4, // IPv6
+            2 => 3, // FQDN
+            else => {
+                // Corrupt framing: drop remaining buffer
+                consumed = data.len;
+                break;
+            },
+        };
+        var pos: usize = 1;
+        const addr_len: usize = switch (uot_atyp) {
+            0 => 4,
+            1 => 16,
+            2 => blk: {
+                if (rem.len < 2) break :blk 0;
+                break :blk 1 + @as(usize, rem[1]);
+            },
+            else => unreachable,
+        };
+        if (uot_atyp == 2 and rem.len < 2) break;
+        if (rem.len < pos + addr_len + 2 + 2) break;
+        const addr_slice = rem[pos .. pos + addr_len];
+        pos += addr_len;
+        const port_slice = rem[pos .. pos + 2];
+        pos += 2;
+        const plen: usize = std.mem.readInt(u16, rem[pos..][0..2], .big);
+        pos += 2;
+        if (rem.len < pos + plen) break;
+        const payload = rem[pos .. pos + plen];
+        pos += plen;
+
+        out.clearRetainingCapacity();
+        try out.appendSlice(allocator, &.{ 0, 0, 0, socks_atyp });
+        try out.appendSlice(allocator, addr_slice);
+        try out.appendSlice(allocator, port_slice);
+        try out.appendSlice(allocator, payload);
+        _ = posix.sendto(udp_fd, out.items, 0, peer, peer_len) catch {};
+        consumed += pos;
+    }
+    if (consumed > 0) {
+        const left = data.len - consumed;
+        if (left > 0) std.mem.copyForwards(u8, rx.items[0..left], rx.items[consumed..]);
+        rx.items.len = left;
+    }
+}
 
 fn nowMs() i64 {
     const ts = posix.clock_gettime(.MONOTONIC) catch unreachable;
@@ -811,6 +988,10 @@ fn handleSocks(allocator: Allocator, client: std.net.Stream, pool: *SessionPool)
     try sendAllFd(client.handle, &.{ 5, 0 });
     const target = try readSocksTarget(allocator, client);
     defer allocator.free(target.addr);
+    if (target.cmd == 3) {
+        try handleSocksUdp(allocator, client, pool);
+        return;
+    }
     const addr = try serializeSocksAddr(allocator, target.atyp, target.addr, target.port);
     defer allocator.free(addr);
     const s = pool.acquire(addr) catch |err| {
@@ -820,6 +1001,57 @@ fn handleSocks(allocator: Allocator, client: std.net.Stream, pool: *SessionPool)
     errdefer s.destroy(allocator);
     try sendAllFd(client.handle, &.{ 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
     try s.relay(client.handle);
+    if (pool.cfg.reuse) {
+        s.idle_since = nowMs();
+        pool.put(s);
+    } else {
+        s.destroy(allocator);
+    }
+}
+
+fn handleSocksUdp(allocator: Allocator, client: std.net.Stream, pool: *SessionPool) !void {
+    const bind_addr = try std.net.Address.parseIp(pool.cfg.listen_host, 0);
+    const udp_fd = try posix.socket(bind_addr.any.family, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, posix.IPPROTO.UDP);
+    defer posix.close(udp_fd);
+    try posix.bind(udp_fd, &bind_addr.any, bind_addr.getOsSockLen());
+
+    var actual: std.net.Address = undefined;
+    var actual_len: posix.socklen_t = @sizeOf(std.net.Address);
+    try posix.getsockname(udp_fd, &actual.any, &actual_len);
+    const udp_port = actual.getPort();
+
+    const uot_addr = try serializeSocksAddr(allocator, 3, UOT_V2_MAGIC_ADDR, 0);
+    defer allocator.free(uot_addr);
+    const s = pool.acquire(uot_addr) catch |err| {
+        sendAllFd(client.handle, &.{ 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }) catch {};
+        return err;
+    };
+    errdefer s.destroy(allocator);
+
+    // Send sing-box UoT v2 request header: isConnect=false (0), IPv4 0.0.0.0:0
+    const uot_req = [_]u8{ 0, 1, 0, 0, 0, 0, 0, 0 };
+    try writeFrame(s, CMD_PSH, s.sid, &uot_req);
+
+    // Reply with bound local UDP address/port
+    var reply: [22]u8 = undefined;
+    var reply_len: usize = 0;
+    if (actual.any.family == posix.AF.INET) {
+        reply[0..4].* = .{ 5, 0, 0, 1 };
+        const ip4 = std.mem.asBytes(&actual.in.sa.addr);
+        @memcpy(reply[4..8], ip4[0..4]);
+        std.mem.writeInt(u16, reply[8..10], udp_port, .big);
+        reply_len = 10;
+    } else if (actual.any.family == posix.AF.INET6) {
+        reply[0..4].* = .{ 5, 0, 0, 4 };
+        @memcpy(reply[4..20], &actual.in6.sa.addr);
+        std.mem.writeInt(u16, reply[20..22], udp_port, .big);
+        reply_len = 22;
+    } else {
+        return error.UnsupportedAddressType;
+    }
+    try sendAllFd(client.handle, reply[0..reply_len]);
+
+    try s.relayUdp(client.handle, udp_fd);
     if (pool.cfg.reuse) {
         s.idle_since = nowMs();
         pool.put(s);
