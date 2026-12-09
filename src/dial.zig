@@ -16,6 +16,70 @@ pub fn remaining(end: i64) !i32 {
 // libc preserves the firmware's hosts, NSS and resolver policy. A bounded
 // child makes a blocking lookup cancellable even on old musl kernels.
 const record_size = 21;
+const DNS_CACHE_TTL_MS: i64 = 30_000;
+const DNS_CACHE_SLOTS = 64;
+const DNS_CACHE_MAX_ADDRS = 8;
+
+const DnsCacheEntry = struct {
+    host_buf: [256]u8 = @splat(0),
+    host_len: u16 = 0,
+    addrs: [DNS_CACHE_MAX_ADDRS]Address = undefined,
+    addr_count: u8 = 0,
+    expires_at: i64 = 0,
+};
+
+var dns_cache_mutex: std.Thread.Mutex = .{};
+var dns_cache: [DNS_CACHE_SLOTS]DnsCacheEntry = @splat(.{});
+
+fn dnsCacheLookup(a: Allocator, host: []const u8, port: u16) !?[]Address {
+    if (host.len == 0 or host.len > 256) return null;
+    const now = nowMs();
+    dns_cache_mutex.lock();
+    defer dns_cache_mutex.unlock();
+    for (&dns_cache) |*e| {
+        if (e.host_len == host.len and e.addr_count > 0 and e.expires_at > now and std.mem.eql(u8, e.host_buf[0..e.host_len], host)) {
+            const out = try a.alloc(Address, e.addr_count);
+            for (0..e.addr_count) |i| {
+                var addr = e.addrs[i];
+                addr.setPort(port);
+                out[i] = addr;
+            }
+            return out;
+        }
+    }
+    return null;
+}
+
+fn dnsCacheStore(host: []const u8, addrs: []const Address) void {
+    if (host.len == 0 or host.len > 256 or addrs.len == 0) return;
+    const now = nowMs();
+    const exp = now + DNS_CACHE_TTL_MS;
+    dns_cache_mutex.lock();
+    defer dns_cache_mutex.unlock();
+    var target: usize = 0;
+    var oldest_exp: i64 = std.math.maxInt(i64);
+    for (&dns_cache, 0..) |*e, i| {
+        if (e.host_len == host.len and std.mem.eql(u8, e.host_buf[0..e.host_len], host)) {
+            target = i;
+            break;
+        }
+        if (e.host_len == 0 or e.expires_at <= now) {
+            target = i;
+            oldest_exp = -1;
+        } else if (e.expires_at < oldest_exp) {
+            oldest_exp = e.expires_at;
+            target = i;
+        }
+    }
+    const slot = &dns_cache[target];
+    @memcpy(slot.host_buf[0..host.len], host);
+    slot.host_len = @intCast(host.len);
+    const count: usize = @min(addrs.len, DNS_CACHE_MAX_ADDRS);
+    for (0..count) |i| slot.addrs[i] = addrs[i];
+    slot.addr_count = @intCast(count);
+    slot.expires_at = exp;
+}
+
 pub fn resolverMain(a: Allocator, host: []const u8) !void {
     const list = try std.net.getAddressList(a, host, 0);
     defer list.deinit();
@@ -38,6 +102,7 @@ pub fn resolverMain(a: Allocator, host: []const u8) !void {
 }
 fn resolve(a: Allocator, host: []const u8, port: u16, end: i64) ![]Address {
     if (Address.parseIp(host, port)) |ip| return a.dupe(Address, &.{ip}) else |_| {}
+    if (try dnsCacheLookup(a, host, port)) |cached| return cached;
     const exe = if (@import("builtin").os.tag == .linux) "/proc/self/exe" else try std.fs.selfExePathAlloc(a);
     defer if (@import("builtin").os.tag != .linux) a.free(exe);
     var child = std.process.Child.init(&.{ exe, "--resolve-host", host }, a);
@@ -72,6 +137,7 @@ fn resolve(a: Allocator, host: []const u8, port: u16, end: i64) ![]Address {
     const term = try child.wait();
     waited = true;
     if (term != .Exited or term.Exited != 0 or list.items.len == 0 or used != 0) return error.UnknownHostName;
+    dnsCacheStore(host, list.items);
     return list.toOwnedSlice(a);
 }
 
@@ -157,7 +223,7 @@ pub const Handshakes = struct {
     const Entry = struct { fd: posix.fd_t = -1, end: i64 = 0 };
     mutex: std.Thread.Mutex = .{},
     changed: std.Thread.Condition = .{},
-    entries: [32]Entry = @splat(.{}),
+    entries: [256]Entry = @splat(.{}),
     pub fn arm(self: *Handshakes, fd: posix.fd_t, end: i64) !usize {
         self.mutex.lock();
         defer self.mutex.unlock();

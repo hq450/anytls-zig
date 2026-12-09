@@ -25,8 +25,11 @@ const CMD_SERVER_SETTINGS: u8 = 10;
 
 const HEADER_LEN: usize = 7;
 const DEFAULT_LISTEN = "127.0.0.1:18081";
-const CONNECTION_WORKER_COUNT = 32;
-const CONNECTION_THREAD_STACK_SIZE = 384 * 1024;
+const MAX_CONCURRENT_CONNS = 256;
+const IDLE_SESSION_SLOTS = 64;
+const CONNECTION_THREAD_STACK_SIZE = 256 * 1024;
+const TCP_IDLE_TIMEOUT_MS: i64 = 300_000;
+const UDP_IDLE_TIMEOUT_MS: i64 = 60_000;
 
 const Config = struct {
     listen_host: []const u8 = "127.0.0.1",
@@ -660,35 +663,49 @@ const Session = struct {
     }
 
     noinline fn relay(self: *Session, local: posix.fd_t) !void {
-        var buf: [32768]u8 = undefined;
+        const buf = try self.allocator.alloc(u8, 16384);
+        defer self.allocator.free(buf);
+        var idle_deadline = nowMs() + TCP_IDLE_TIMEOUT_MS;
         var fds = [_]posix.pollfd{
             .{ .fd = self.tls.stream.handle, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = local, .events = posix.POLL.IN, .revents = 0 },
         };
         while (true) {
-            const timeout: i32 = if (self.ack_deadline) |deadline| blk: {
-                const left = deadline - nowMs();
-                if (left <= 0) return error.StreamAckTimeout;
-                break :blk @intCast(left);
-            } else -1;
+            const now = nowMs();
+            var deadline = idle_deadline;
+            if (self.ack_deadline) |ack_dl| {
+                if (ack_dl < deadline) deadline = ack_dl;
+            }
+            const left = deadline - now;
+            if (left <= 0) {
+                if (self.ack_deadline) |ack_dl| {
+                    if (now >= ack_dl) return error.StreamAckTimeout;
+                }
+                return error.IdleTimeout;
+            }
+            const timeout: i32 = @intCast(@min(left, 60_000));
             const ready = self.buffered();
-            _ = try posix.poll(&fds, if (ready) 0 else timeout);
+            const n_ready = try posix.poll(&fds, if (ready) 0 else timeout);
+            if (!ready and n_ready == 0) continue;
             if (ready or fds[0].revents != 0) {
+                idle_deadline = nowMs() + TCP_IDLE_TIMEOUT_MS;
                 if (try self.readStep(local)) return;
             }
             if (fds[1].revents != 0) {
-                const n = try posix.recv(local, &buf, 0);
+                const n = try posix.recv(local, buf, 0);
                 if (n == 0) {
                     try writeFrame(self, CMD_FIN, self.sid, "");
                     return;
                 }
+                idle_deadline = nowMs() + TCP_IDLE_TIMEOUT_MS;
                 try writeFrame(self, CMD_PSH, self.sid, buf[0..n]);
             }
         }
     }
 
     noinline fn relayUdp(self: *Session, ctrl_fd: posix.fd_t, udp_fd: posix.fd_t) !void {
-        var udp_buf: [65535]u8 = undefined;
+        const udp_buf = try self.allocator.alloc(u8, 65535);
+        defer self.allocator.free(udp_buf);
         var out_buf: std.ArrayList(u8) = .empty;
         defer out_buf.deinit(self.allocator);
         var uot_rx: std.ArrayList(u8) = .empty;
@@ -696,6 +713,7 @@ const Session = struct {
         var peer_addr: posix.sockaddr.storage = undefined;
         var peer_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
         var has_peer = false;
+        var idle_deadline = nowMs() + UDP_IDLE_TIMEOUT_MS;
 
         var fds = [_]posix.pollfd{
             .{ .fd = self.tls.stream.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -703,15 +721,25 @@ const Session = struct {
             .{ .fd = ctrl_fd, .events = posix.POLL.IN, .revents = 0 },
         };
         while (true) {
-            const timeout: i32 = if (self.ack_deadline) |deadline| blk: {
-                const left = deadline - nowMs();
-                if (left <= 0) return error.StreamAckTimeout;
-                break :blk @intCast(left);
-            } else -1;
+            const now = nowMs();
+            var deadline = idle_deadline;
+            if (self.ack_deadline) |ack_dl| {
+                if (ack_dl < deadline) deadline = ack_dl;
+            }
+            const left = deadline - now;
+            if (left <= 0) {
+                if (self.ack_deadline) |ack_dl| {
+                    if (now >= ack_dl) return error.StreamAckTimeout;
+                }
+                return error.IdleTimeout;
+            }
+            const timeout: i32 = @intCast(@min(left, 30_000));
             const ready = self.buffered();
-            _ = try posix.poll(&fds, if (ready) 0 else timeout);
+            const n_ready = try posix.poll(&fds, if (ready) 0 else timeout);
+            if (!ready and n_ready == 0) continue;
 
             if (ready or fds[0].revents != 0) {
+                idle_deadline = nowMs() + UDP_IDLE_TIMEOUT_MS;
                 const fin = try self.readStepSink(null, &uot_rx);
                 if (has_peer and uot_rx.items.len > 0) {
                     try flushUotToSocksUdp(self.allocator, &uot_rx, &out_buf, udp_fd, @ptrCast(&peer_addr), peer_len);
@@ -721,11 +749,12 @@ const Session = struct {
             if (fds[1].revents != 0) {
                 var from_addr: posix.sockaddr.storage = undefined;
                 var from_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-                const n = posix.recvfrom(udp_fd, &udp_buf, 0, @ptrCast(&from_addr), &from_len) catch |err| switch (err) {
+                const n = posix.recvfrom(udp_fd, udp_buf, 0, @ptrCast(&from_addr), &from_len) catch |err| switch (err) {
                     error.WouldBlock => 0,
                     else => return err,
                 };
                 if (n > 0) {
+                    idle_deadline = nowMs() + UDP_IDLE_TIMEOUT_MS;
                     peer_addr = from_addr;
                     peer_len = from_len;
                     has_peer = true;
@@ -862,7 +891,7 @@ const SessionPool = struct {
     cfg: Config,
     mutex: std.Thread.Mutex = .{},
     slots: *std.Thread.Semaphore,
-    idle: [CONNECTION_WORKER_COUNT]?*Session = @splat(null),
+    idle: [IDLE_SESSION_SLOTS]?*Session = @splat(null),
     serial: u64 = 0,
     padding_factory: padding.Factory,
     handshakes: *dial.Handshakes,
@@ -1095,7 +1124,7 @@ pub fn main() !void {
     if (need_trust) shared_trust = try @import("trust.zig").load(allocator);
     defer if (need_trust) shared_trust.deinit(allocator);
 
-    var shared_slots: std.Thread.Semaphore = .{ .permits = CONNECTION_WORKER_COUNT };
+    var shared_slots: std.Thread.Semaphore = .{ .permits = MAX_CONCURRENT_CONNS };
     var shared_handshakes: dial.Handshakes = .{};
     (try std.Thread.spawn(.{}, dial.Handshakes.run, .{&shared_handshakes})).detach();
 
@@ -1114,7 +1143,7 @@ pub fn main() !void {
             .handshakes = &shared_handshakes,
         };
         const listen_addr = try std.net.Address.parseIp(cfg_copy.listen_host, cfg_copy.listen_port);
-        servers[i] = try listen_addr.listen(.{ .reuse_address = true });
+        servers[i] = try listen_addr.listen(.{ .reuse_address = true, .kernel_backlog = 256 });
         pfds[i] = .{ .fd = servers[i].stream.handle, .events = posix.POLL.IN, .revents = 0 };
         if (configs.len <= 8) {
             std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={}", .{ client_name, cfg_copy.listen_host, cfg_copy.listen_port, cfg_copy.server_host, cfg_copy.server_port, cfg_copy.sni, cfg_copy.insecure });
@@ -1123,14 +1152,6 @@ pub fn main() !void {
     if (configs.len > 8) {
         std.log.info("{s} listening on {} endpoints", .{ client_name, configs.len });
     }
-
-    var connection_pool: std.Thread.Pool = undefined;
-    try connection_pool.init(.{
-        .allocator = allocator,
-        .n_jobs = CONNECTION_WORKER_COUNT,
-        .stack_size = CONNECTION_THREAD_STACK_SIZE,
-    });
-    defer connection_pool.deinit();
 
     if (any_reuse) (try std.Thread.spawn(.{}, sweepAllPools, .{ pools, min_check })).detach();
 
@@ -1143,12 +1164,13 @@ pub fn main() !void {
                 std.Thread.sleep(100 * std.time.ns_per_ms);
                 continue;
             };
-            connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pools[0] }) catch |err| {
-                std.log.err("queue connection failed: {}", .{err});
+            const t = std.Thread.spawn(.{ .stack_size = CONNECTION_THREAD_STACK_SIZE }, handleSocksThread, .{ allocator, conn.stream, &pools[0] }) catch |err| {
+                std.log.err("spawn connection failed: {}", .{err});
                 conn.stream.close();
                 shared_slots.post();
                 continue;
             };
+            t.detach();
         }
     } else {
         while (true) {
@@ -1167,12 +1189,13 @@ pub fn main() !void {
                     std.log.err("accept failed on endpoint {}: {}", .{ i, err });
                     continue;
                 };
-                connection_pool.spawn(handleSocksThread, .{ allocator, conn.stream, &pools[i] }) catch |err| {
-                    std.log.err("queue connection failed: {}", .{err});
+                const t = std.Thread.spawn(.{ .stack_size = CONNECTION_THREAD_STACK_SIZE }, handleSocksThread, .{ allocator, conn.stream, &pools[i] }) catch |err| {
+                    std.log.err("spawn connection failed: {}", .{err});
                     conn.stream.close();
                     shared_slots.post();
                     continue;
                 };
+                t.detach();
             }
         }
     }
