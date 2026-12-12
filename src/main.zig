@@ -384,7 +384,11 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
     }
 
     if (config_path) |path| {
-        const raw = try std.fs.cwd().readFileAlloc(allocator, path, 4 * 1024 * 1024);
+        // Older router kernels lack statx, so read without querying the file size.
+        const file = try std.fs.cwd().openFile(path, .{});
+        defer file.close();
+        const raw = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
+        defer allocator.free(raw);
         return try parseConfigJson(allocator, raw);
     }
 
