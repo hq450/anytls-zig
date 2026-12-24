@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const padding = @import("padding.zig");
 const dial = @import("dial.zig");
-const TlsClient = std.crypto.tls.Client;
+const TlsClient = @import("tls_client.zig");
 
 const version = build_options.version;
 const client_name = "anytls-zig/" ++ version;
@@ -54,6 +54,7 @@ const Config = struct {
     server_host: []const u8 = "",
     server_port: u16 = 443,
     sni: []const u8 = "",
+    pcs: []const [32]u8 = &.{},
     password: []const u8 = "",
     trust: std.crypto.Certificate.Bundle = .{},
     insecure: bool = true,
@@ -79,25 +80,13 @@ const TlsConn = struct {
     stream_writer: std.net.Stream.Writer,
     tls: TlsClient,
 
-    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes, sni_disabled: *std.atomic.Value(bool)) !*TlsConn {
-        const tls_host = if (insecure) tlsHost(server_host, sni) else if (sni.len != 0) sni else server_host;
-        if (insecure and sni_disabled.load(.acquire)) {
-            return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
-        }
-        if (insecure and tls_host.len > 0) {
-            return connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust, end, guard) catch |err| switch (err) {
-                error.CertificateHostMismatch => {
-                    std.log.warn("TLS certificate host mismatch for SNI {s}, retrying without SNI in insecure mode", .{tls_host});
-                    sni_disabled.store(true, .release);
-                    return try connectWithTlsHost(allocator, server_host, server_port, "", insecure, trust, end, guard);
-                },
-                else => return err,
-            };
-        }
-        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, insecure, trust, end, guard);
+    fn connect(allocator: Allocator, server_host: []const u8, server_port: u16, sni: []const u8, pcs: []const [32]u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
+        const use_pin = !insecure and pcs.len > 0;
+        const tls_host = if (insecure or use_pin) tlsHost(server_host, sni) else if (sni.len != 0) sni else server_host;
+        return try connectWithTlsHost(allocator, server_host, server_port, tls_host, if (use_pin) pcs else &.{}, insecure, trust, end, guard);
     }
 
-    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
+    fn connectWithTlsHost(allocator: Allocator, server_host: []const u8, server_port: u16, tls_host: []const u8, pcs: []const [32]u8, insecure: bool, trust: std.crypto.Certificate.Bundle, end: i64, guard: *dial.Handshakes) !*TlsConn {
         const self = try allocator.create(TlsConn);
         errdefer allocator.destroy(self);
 
@@ -120,12 +109,15 @@ const TlsConn = struct {
 
         const watch = try guard.arm(self.stream.handle, end);
         defer guard.disarm(watch);
+        const verify_host = !insecure and pcs.len == 0;
         self.tls = TlsClient.init(
             self.stream_reader.interface(),
             &self.stream_writer.interface,
             .{
                 .host = if (tls_host.len > 0) .{ .explicit = tls_host } else .no_verification,
-                .ca = if (insecure) .no_verification else .{ .bundle = trust },
+                .verify_host = verify_host,
+                .pinned_cert_sha256 = pcs,
+                .ca = if (insecure or pcs.len > 0) .no_verification else .{ .bundle = trust },
                 .read_buffer = tls_read_buffer,
                 .write_buffer = socket_write_buffer,
                 .allow_truncation_attacks = true,
@@ -171,6 +163,7 @@ fn printUsage() void {
         \\  -p, --password VALUE    AnyTLS password
         \\  --password-file PATH    Read AnyTLS password from file
         \\  -sni VALUE              TLS SNI
+        \\  --pcs VALUE             Pinned peer certificate SHA-256 hex (comma-separated)
         \\  --insecure              Disable CA verification, default
         \\  --verify                Enable system CA and host verification
         \\  --dial-timeout SEC       Total DNS, TCP and TLS setup time (default 10)
@@ -212,6 +205,56 @@ fn queryValue(query: []const u8, key: []const u8) []const u8 {
 fn dupPercentDecoded(allocator: Allocator, value: []const u8) ![]const u8 {
     const buffer = try allocator.dupe(u8, value);
     return std.Uri.percentDecodeInPlace(buffer);
+}
+
+fn hexNibble(ch: u8) !u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => error.InvalidCertPin,
+    };
+}
+
+fn parseSinglePinSha256(raw: []const u8) ![32]u8 {
+    var text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len >= 7 and std.ascii.startsWithIgnoreCase(text, "sha256:")) {
+        text = text[7..];
+    } else if (text.len >= 7 and std.ascii.startsWithIgnoreCase(text, "sha256/")) {
+        text = text[7..];
+    }
+    var hex: [64]u8 = undefined;
+    var count: usize = 0;
+    for (text) |ch| {
+        if (ch == ':' or ch == '-' or ch == ' ' or ch == '\t') continue;
+        if (count >= 64) return error.InvalidCertPin;
+        _ = try hexNibble(ch);
+        hex[count] = ch;
+        count += 1;
+    }
+    if (count != 64) return error.InvalidCertPin;
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        const hi = try hexNibble(hex[i * 2]);
+        const lo = try hexNibble(hex[i * 2 + 1]);
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+fn parsePinSha256List(allocator: Allocator, raw: []const u8) ![]const [32]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return &.{};
+    var list: std.ArrayList([32]u8) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.splitAny(u8, trimmed, ",;\n");
+    while (it.next()) |part| {
+        const item = std.mem.trim(u8, part, " \t\r\n");
+        if (item.len == 0) continue;
+        try list.append(allocator, try parseSinglePinSha256(item));
+    }
+    if (list.items.len == 0) return &.{};
+    return try list.toOwnedSlice(allocator);
 }
 
 fn parseHostPort(allocator: Allocator, value: []const u8, default_port: u16) !struct { host: []const u8, port: u16 } {
@@ -262,7 +305,26 @@ fn parseServerUri(allocator: Allocator, value: []const u8, cfg: *Config) !void {
     if (uri.query) |query_component| {
         const query = try query_component.toRawMaybeAlloc(allocator);
         const sni = queryValue(query, "sni");
-        if (sni.len > 0) cfg.sni = try dupPercentDecoded(allocator, sni);
+        if (sni.len > 0) {
+            cfg.sni = try dupPercentDecoded(allocator, sni);
+        } else {
+            const peer = queryValue(query, "peer");
+            if (peer.len > 0) cfg.sni = try dupPercentDecoded(allocator, peer);
+        }
+        const pcs_q = blk: {
+            const a = queryValue(query, "pcs");
+            if (a.len > 0) break :blk a;
+            const b = queryValue(query, "hpkp");
+            if (b.len > 0) break :blk b;
+            const c = queryValue(query, "pinSHA256");
+            if (c.len > 0) break :blk c;
+            break :blk queryValue(query, "fingerprint");
+        };
+        if (pcs_q.len > 0) {
+            const pcs_dec = try dupPercentDecoded(allocator, pcs_q);
+            cfg.pcs = try parsePinSha256List(allocator, pcs_dec);
+            if (cfg.pcs.len > 0) cfg.insecure = false;
+        }
         const dial_seconds = queryValue(query, "dial-timeout");
         if (dial_seconds.len > 0) cfg.dial_seconds = try number(dial_seconds, 1, 3600, true);
         const idle_seconds = queryValue(query, "idle-session-timeout");
@@ -326,7 +388,8 @@ const JsonEndpoint = struct {
     server: []const u8,
     password: []const u8,
     sni: []const u8 = "",
-    insecure: bool = true,
+    pcs: []const u8 = "",
+    insecure: ?bool = null,
     reuse: bool = true,
     dial_timeout: u32 = 10,
     idle_session_timeout: u32 = 30,
@@ -350,7 +413,8 @@ fn parseConfigJson(allocator: Allocator, raw: []const u8) ![]Config {
         try parseServerAddr(allocator, ep.server, &cfg);
         cfg.password = try allocator.dupe(u8, ep.password);
         cfg.sni = try allocator.dupe(u8, ep.sni);
-        cfg.insecure = ep.insecure;
+        cfg.pcs = try parsePinSha256List(allocator, ep.pcs);
+        cfg.insecure = ep.insecure orelse (cfg.pcs.len == 0);
         cfg.reuse = ep.reuse;
         cfg.dial_seconds = std.math.clamp(ep.dial_timeout, 1, 3600);
         cfg.idle_seconds = std.math.clamp(ep.idle_session_timeout, 6, 86400);
@@ -364,6 +428,7 @@ fn parseConfigJson(allocator: Allocator, raw: []const u8) ![]Config {
 
 fn parseArgsMulti(allocator: Allocator) ![]Config {
     var cfg = Config{};
+    var insecure_explicit = false;
     var config_path: ?[]const u8 = null;
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
@@ -386,6 +451,9 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
             cfg.password = try readTextFileTrimmed(allocator, args.next() orelse dieUsage());
         } else if (std.mem.eql(u8, arg, "-sni") or std.mem.eql(u8, arg, "--sni")) {
             cfg.sni = try allocator.dupe(u8, args.next() orelse dieUsage());
+        } else if (std.mem.eql(u8, arg, "-pcs") or std.mem.eql(u8, arg, "--pcs") or std.mem.eql(u8, arg, "--pin-sha256")) {
+            cfg.pcs = try parsePinSha256List(allocator, args.next() orelse dieUsage());
+            if (cfg.pcs.len > 0 and !insecure_explicit) cfg.insecure = false;
         } else if (std.mem.eql(u8, arg, "--resolve-host")) {
             const h = args.next() orelse dieUsage();
             try dial.resolverMain(allocator, h);
@@ -402,8 +470,10 @@ fn parseArgsMulti(allocator: Allocator) ![]Config {
             cfg.reuse = false;
         } else if (std.mem.eql(u8, arg, "--insecure")) {
             cfg.insecure = true;
+            insecure_explicit = true;
         } else if (std.mem.eql(u8, arg, "--verify")) {
             cfg.insecure = false;
+            insecure_explicit = true;
         } else if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "version") or std.mem.eql(u8, arg, "-V")) {
             try std.fs.File.stdout().writeAll(version ++ "\n");
             std.process.exit(0);
@@ -927,7 +997,6 @@ const SessionPool = struct {
     serial: u64 = 0,
     padding_factory: padding.Factory,
     handshakes: *dial.Handshakes,
-    insecure_sni_disabled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     fn retainIdle(self: *SessionPool, s: *Session) bool {
         var newer: usize = 0;
         for (self.idle) |item| {
@@ -942,7 +1011,7 @@ const SessionPool = struct {
         const s = try self.allocator.create(Session);
         errdefer self.allocator.destroy(s);
         const c = self.cfg;
-        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.insecure, c.trust, nowMs() + @as(i64, c.dial_seconds) * 1000, self.handshakes, &self.insecure_sni_disabled);
+        const tls = try TlsConn.connect(self.allocator, c.server_host, c.server_port, c.sni, c.pcs, c.insecure, c.trust, nowMs() + @as(i64, c.dial_seconds) * 1000, self.handshakes);
         errdefer tls.close(self.allocator);
         const policy = self.padding_factory.auth();
         try writeAuth(self.allocator, tls, c.password, policy.length);
@@ -1171,7 +1240,7 @@ pub fn main() !void {
     var any_reuse = false;
     var min_check: u32 = 86400;
     for (configs) |c| {
-        if (!c.insecure) need_trust = true;
+        if (!c.insecure and c.pcs.len == 0) need_trust = true;
         if (c.reuse) {
             any_reuse = true;
             if (c.check_seconds < min_check) min_check = c.check_seconds;
@@ -1191,7 +1260,7 @@ pub fn main() !void {
 
     for (configs, 0..) |c, i| {
         var cfg_copy = c;
-        if (!cfg_copy.insecure) cfg_copy.trust = shared_trust;
+        if (!cfg_copy.insecure and cfg_copy.pcs.len == 0) cfg_copy.trust = shared_trust;
         pools[i] = .{
             .allocator = allocator,
             .cfg = cfg_copy,
@@ -1203,7 +1272,7 @@ pub fn main() !void {
         servers[i] = try listenTcpCompat(listen_addr, 256);
         pfds[i] = .{ .fd = servers[i].stream.handle, .events = posix.POLL.IN, .revents = 0 };
         if (configs.len <= 8) {
-            std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={}", .{ client_name, cfg_copy.listen_host, cfg_copy.listen_port, cfg_copy.server_host, cfg_copy.server_port, cfg_copy.sni, cfg_copy.insecure });
+            std.log.info("{s} listening {s}:{} => {s}:{} sni={s} insecure={} pcs={}", .{ client_name, cfg_copy.listen_host, cfg_copy.listen_port, cfg_copy.server_host, cfg_copy.server_port, cfg_copy.sni, cfg_copy.insecure, cfg_copy.pcs.len });
         }
     }
     if (configs.len > 8) {
@@ -1264,11 +1333,12 @@ test "parseConfigJson parses multi-endpoint config" {
     const raw =
         \\{"endpoints":[
         \\  {"listen":"127.0.0.1:24001","server":"a.example.com:443","password":"p1","sni":"s1.example.com","insecure":true,"reuse":false,"dial_timeout":5},
-        \\  {"listen":"127.0.0.1:24002","server":"b.example.com:8443","password":"p2","insecure":false}
+        \\  {"listen":"127.0.0.1:24002","server":"b.example.com:8443","password":"p2","insecure":false},
+        \\  {"listen":"127.0.0.1:24003","server":"c.example.com:443","password":"p3","sni":"s3.example.com","pcs":"33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87"}
         \\]}
     ;
     const cfgs = try parseConfigJson(arena.allocator(), raw);
-    try std.testing.expectEqual(@as(usize, 2), cfgs.len);
+    try std.testing.expectEqual(@as(usize, 3), cfgs.len);
     try std.testing.expectEqual(@as(u16, 24001), cfgs[0].listen_port);
     try std.testing.expectEqualStrings("a.example.com", cfgs[0].server_host);
     try std.testing.expectEqual(false, cfgs[0].reuse);
@@ -1277,4 +1347,28 @@ test "parseConfigJson parses multi-endpoint config" {
     try std.testing.expectEqual(@as(u16, 8443), cfgs[1].server_port);
     try std.testing.expectEqual(false, cfgs[1].insecure);
     try std.testing.expectEqual(true, cfgs[1].reuse);
+    try std.testing.expectEqual(@as(usize, 0), cfgs[1].pcs.len);
+    try std.testing.expectEqual(@as(usize, 1), cfgs[2].pcs.len);
+    try std.testing.expectEqual(false, cfgs[2].insecure);
+    try std.testing.expectEqual(@as(u8, 0x33), cfgs[2].pcs[0][0]);
+    try std.testing.expectEqual(@as(u8, 0x87), cfgs[2].pcs[0][31]);
+}
+
+test "parsePinSha256List and parseServerUri support peer and hpkp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pins = try parsePinSha256List(arena.allocator(), "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff, 33:28:5C:58:23:56:16:6C:64:58:39:21:F9:CF:98:17:B1:3F:3D:85:12:70:CB:E2:01:A9:42:ED:83:AF:08:87");
+    try std.testing.expectEqual(@as(usize, 2), pins.len);
+    try std.testing.expectEqual(@as(u8, 0x00), pins[0][0]);
+    try std.testing.expectEqual(@as(u8, 0xff), pins[0][31]);
+    try std.testing.expectEqual(@as(u8, 0x33), pins[1][0]);
+    try std.testing.expectError(error.InvalidCertPin, parsePinSha256List(arena.allocator(), "deadbeef"));
+
+    var cfg = Config{};
+    try parseServerUri(arena.allocator(), "anytls://secret@example.com:443?peer=cdn.example.net&insecure=0&hpkp=33%3A28%3A5C%3A58%3A23%3A56%3A16%3A6C%3A64%3A58%3A39%3A21%3AF9%3ACF%3A98%3A17%3AB1%3A3F%3A3D%3A85%3A12%3A70%3ACB%3AE2%3A01%3AA9%3A42%3AED%3A83%3AAF%3A08%3A87", &cfg);
+    try std.testing.expectEqualStrings("cdn.example.net", cfg.sni);
+    try std.testing.expectEqual(false, cfg.insecure);
+    try std.testing.expectEqual(@as(usize, 1), cfg.pcs.len);
+    try std.testing.expectEqual(@as(u8, 0x33), cfg.pcs[0][0]);
+    try std.testing.expectEqual(@as(u8, 0x87), cfg.pcs[0][31]);
 }
