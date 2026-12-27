@@ -1,22 +1,84 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const posix = std.posix;
 
+// Zig 0.15's default tlcsprng lazily mmaps a 4 KiB MADV_WIPEONFORK page per
+// thread and never munmaps it on thread exit, leaking 4 KiB on every detached
+// connection thread that touches std.crypto.random. Route directly through
+// compatCryptoRandomSeed (getrandom on Linux >= 3.17; mutex-guarded CSPRNG
+// seeded from /dev/urandom on older kernels such as Linux 2.6.36).
 pub const std_options: std.Options = .{
+    .crypto_always_getrandom = true,
     .cryptoRandomSeed = compatCryptoRandomSeed,
 };
 
+const FallbackPid = if (builtin.os.tag == .linux) std.os.linux.pid_t else i32;
+var fallback_rng_mutex: std.Thread.Mutex = .{};
+var fallback_rng_ready: bool = false;
+var fallback_rng_pid: FallbackPid = 0;
+var fallback_rng: std.Random.DefaultCsprng = undefined;
+var getrandom_enosys = std.atomic.Value(bool).init(false);
+
+fn readDevUrandom(buffer: []u8) void {
+    const file = std.fs.openFileAbsolute("/dev/urandom", .{}) catch @panic("failed to open /dev/urandom");
+    defer file.close();
+    var filled: usize = 0;
+    while (filled < buffer.len) {
+        const n = file.read(buffer[filled..]) catch @panic("failed to read /dev/urandom");
+        if (n == 0) @panic("unexpected EOF reading /dev/urandom");
+        filled += n;
+    }
+}
+
+fn fillFromFallbackCsprng(buffer: []u8) void {
+    const pid: FallbackPid = if (builtin.os.tag == .linux) std.os.linux.getpid() else 0;
+    fallback_rng_mutex.lock();
+    defer fallback_rng_mutex.unlock();
+    if (!fallback_rng_ready or (builtin.os.tag == .linux and fallback_rng_pid != pid)) {
+        var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        readDevUrandom(&seed);
+        fallback_rng = std.Random.DefaultCsprng.init(seed);
+        std.crypto.secureZero(u8, &seed);
+        fallback_rng_pid = pid;
+        fallback_rng_ready = true;
+    }
+    fallback_rng.fill(buffer);
+}
+
 fn compatCryptoRandomSeed(buffer: []u8) void {
-    posix.getrandom(buffer) catch {
-        const file = std.fs.openFileAbsolute("/dev/urandom", .{}) catch @panic("failed to open /dev/urandom");
-        defer file.close();
-        var filled: usize = 0;
-        while (filled < buffer.len) {
-            const n = file.read(buffer[filled..]) catch @panic("failed to read /dev/urandom");
-            if (n == 0) @panic("unexpected EOF reading /dev/urandom");
-            filled += n;
+    if (buffer.len == 0) return;
+    if (builtin.os.tag == .linux) {
+        if (!getrandom_enosys.load(.acquire)) {
+            var rem = buffer;
+            while (rem.len != 0) {
+                const rc = std.os.linux.getrandom(rem.ptr, rem.len, 0);
+                switch (std.os.linux.E.init(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) {
+                            fillFromFallbackCsprng(rem);
+                            return;
+                        }
+                        rem = rem[rc..];
+                    },
+                    .INTR => continue,
+                    .NOSYS => {
+                        getrandom_enosys.store(true, .release);
+                        fillFromFallbackCsprng(rem);
+                        return;
+                    },
+                    else => {
+                        fillFromFallbackCsprng(rem);
+                        return;
+                    },
+                }
+            }
+            return;
         }
-    };
+        fillFromFallbackCsprng(buffer);
+        return;
+    }
+    posix.getrandom(buffer) catch fillFromFallbackCsprng(buffer);
 }
 
 const Allocator = std.mem.Allocator;
@@ -1231,6 +1293,7 @@ fn listenTcpCompat(address: std.net.Address, kernel_backlog: u31) !std.net.Serve
 }
 
 pub fn main() !void {
+    comptime std.debug.assert(std.options.crypto_always_getrandom);
     const allocator = std.heap.c_allocator;
     var args_arena = std.heap.ArenaAllocator.init(allocator);
     defer args_arena.deinit();
@@ -1371,4 +1434,29 @@ test "parsePinSha256List and parseServerUri support peer and hpkp" {
     try std.testing.expectEqual(@as(usize, 1), cfg.pcs.len);
     try std.testing.expectEqual(@as(u8, 0x33), cfg.pcs[0][0]);
     try std.testing.expectEqual(@as(u8, 0x87), cfg.pcs[0][31]);
+}
+
+test "std.crypto.random and fallback CSPRNG produce entropy across threads without tlcsprng mmap" {
+    try std.testing.expect(std_options.crypto_always_getrandom);
+    const Worker = struct {
+        fn run(out: *[32]u8) void {
+            compatCryptoRandomSeed(out);
+        }
+    };
+    var samples: [8][32]u8 = @splat(@splat(0));
+    var threads: [8]std.Thread = undefined;
+    for (0..threads.len) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&samples[i]});
+    }
+    for (threads) |t| t.join();
+    for (0..samples.len) |i| {
+        try std.testing.expect(!std.mem.allEqual(u8, &samples[i], 0));
+        if (i > 0) try std.testing.expect(!std.mem.eql(u8, &samples[i - 1], &samples[i]));
+    }
+    var fb1: [32]u8 = @splat(0);
+    var fb2: [32]u8 = @splat(0);
+    fillFromFallbackCsprng(&fb1);
+    fillFromFallbackCsprng(&fb2);
+    try std.testing.expect(!std.mem.allEqual(u8, &fb1, 0));
+    try std.testing.expect(!std.mem.eql(u8, &fb1, &fb2));
 }
